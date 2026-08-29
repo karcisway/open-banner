@@ -1,2 +1,4 @@
 .shots
 templates
+node_modules
+dist

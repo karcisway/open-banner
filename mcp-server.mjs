@@ -9,9 +9,9 @@
 // server so an open editor tab live-reloads.
 //
 // Register it (Claude Code):
-//   claude mcp add open-banner -- node <repo>/ads-skill/open-banner/mcp-server.mjs
+//   claude mcp add open-banner -- node <repo>/mcp-server.mjs
 // or in any MCP client config:
-//   { "command": "node", "args": ["<repo>/ads-skill/open-banner/mcp-server.mjs"] }
+//   { "command": "node", "args": ["<repo>/mcp-server.mjs"] }
 
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -19,8 +19,8 @@ import {
   repoRoot, resolveSafe, toRepoPath, saveFile, budgetReport, buildAdZip,
   generateImage, screenshot, listAds, listAssets, listTemplates, createAdFromTemplate, DEFAULT_BUDGET,
 } from './lib.mjs'
-import { presetsFor, ANIMS } from './animations.mjs'
-import { readStateFromHtml, applyStateToHtml, mergeState, emptyState } from './emit.mjs'
+import { presetsFor, ANIMS } from './src/lib/animations.mjs'
+import { readStateFromHtml, applyStateToHtml, mergeState, emptyState } from './src/lib/emit.mjs'
 
 const BRIDGE_PORT = Number(process.env.OPEN_BANNER_PORT) || 8791
 const PROTOCOL_VERSION = '2024-11-05'
@@ -176,7 +176,7 @@ const tools = {
       required: ['path'],
     },
     async run({ path: p, width = 300, height = 250, delayMs = 1500 }) {
-      const out = `/ads-skill/open-banner/.shots/${path.basename(p, path.extname(p))}-${width}x${height}.png`
+      const out = `/.shots/${path.basename(p, path.extname(p))}-${width}x${height}.png`
       const saved = await screenshot({
         url: `http://localhost:${BRIDGE_PORT}${p}`,
         out, width, height, delayMs,
@@ -262,7 +262,7 @@ async function handle(msg) {
         + 'new_ad_from_template or read_ad -> '
         + 'generate_image / patch_ad -> screenshot_ad to see the result -> iterate -> check_budget -> export_zip. '
         + `Every creative must fit ${DEFAULT_BUDGET} bytes. Animation presets come from list_animations. `
-        + `screenshot_ad needs the bridge server running: node ads-skill/open-banner/server.mjs`,
+        + `screenshot_ad needs the bridge server running: node server.mjs`,
     }
   }
   if (method === 'ping') return {}

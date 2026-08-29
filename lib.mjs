@@ -10,7 +10,7 @@ import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 export const here = path.dirname(fileURLToPath(import.meta.url))
-export const repoRoot = path.resolve(here, '..', '..') // .../animated
+export const repoRoot = path.resolve(here)
 
 /** Google Ads / DV360 hard cap for a single HTML5 creative bundle. */
 export const DEFAULT_BUDGET = 150 * 1024

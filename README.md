@@ -7,18 +7,18 @@ export-size meter against the Google Ads 150 KB cap, and an MCP server so an
 outside model (ChatGPT, Claude) can drive the same creatives and *look at* what
 it made.
 
-Pure static HTML/JS plus zero-dependency Node scripts — no build step, no
-framework, nothing installed beyond the ChatGPT subscription the `image-gen`
-skill already uses and a Chrome/Edge binary for screenshots.
+The editor source lives at the project root as a small Svelte/Vite app. The
+Node bridge and MCP server stay alongside it, while production frontend output
+is generated into `dist/`.
 
 ## Run it
 
 ```bash
-node ads-skill/open-banner/server.mjs
+npm run dev
 ```
 
-Then open `http://localhost:8791/ads-skill/open-banner/index.html`. (Custom
-port: `node server.mjs --port=8080`.)
+Then open `http://localhost:5173/`. The bridge runs on port 8791 behind the
+dev server. (Custom bridge port: `node server.mjs --port=8080`.)
 
 The bridge server serves the repo same-origin and adds the endpoints a static
 file server can't: `/api/save`, `/api/upload`, `/api/generate`,
@@ -223,17 +223,17 @@ as `window.openBanner`.
 ## MCP: let a model drive the editor
 
 ```bash
-node ads-skill/open-banner/mcp-server.mjs      # stdio JSON-RPC, no deps
+node mcp-server.mjs      # stdio JSON-RPC, no deps
 ```
 
 Register it with any MCP client:
 
 ```bash
-claude mcp add open-banner -- node <repo>/ads-skill/open-banner/mcp-server.mjs
+claude mcp add open-banner -- node <repo>/mcp-server.mjs
 ```
 
 ```json
-{ "mcpServers": { "open-banner": { "command": "node", "args": ["<repo>/ads-skill/open-banner/mcp-server.mjs"] } } }
+{ "mcpServers": { "open-banner": { "command": "node", "args": ["<repo>/mcp-server.mjs"] } } }
 ```
 
 | Tool | What it does |
@@ -253,8 +253,9 @@ claude mcp add open-banner -- node <repo>/ads-skill/open-banner/mcp-server.mjs
 
 The intended loop is `list_templates / list_ads → new_ad_from_template / read_ad → generate_image / patch_ad →
 screenshot_ad → iterate → check_budget → export_zip`. Because the MCP server and
-the browser editor share one emitter (`emit.mjs`) and one animation library
-(`animations.mjs`), an agent's edit and a person's edit produce the same bytes.
+the browser editor share one emitter (`src/lib/emit.mjs`) and one animation
+library (`src/lib/animations.mjs`), an agent's edit and a person's edit
+produce the same bytes.
 Every agent write pings the bridge server, and any editor tab open on that file
 reloads itself — so you can watch a model work.
 
@@ -266,10 +267,10 @@ usual place, and `OPEN_BANNER_PORT` at the bridge if you moved it.
 
 | File | Owns |
 | --- | --- |
-| `index.html` / `editor.js` | the editor UI |
+| `src/` / `index.html` | the editor UI source |
 | `templates/` | starter creatives (one folder each, `meta.json` describes it) |
-| `animations.mjs` | the animation preset library (shared) |
-| `emit.mjs` | CSS emission and the on-disk state format (shared) |
+| `src/lib/animations.mjs` | the animation preset library (shared) |
+| `src/lib/emit.mjs` | CSS emission and the on-disk state format (shared) |
 | `lib.mjs` | paths, shippable-file scan, budget, ZIP, screenshot, imagegen |
 | `server.mjs` | HTTP bridge for the browser |
 | `mcp-server.mjs` | MCP stdio server for agents |

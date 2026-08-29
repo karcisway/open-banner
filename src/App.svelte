@@ -27,7 +27,7 @@
 
   <TimelinePanel />
 </div>
-<input type="hidden" id="ad-path" value="/google-ads/open-banner/templates/editorial-split/300x250.html">
+<input type="hidden" id="ad-path" value="/templates/editorial-split/300x250.html">
 <input type="file" id="project-file-input" accept="application/json" style="display:none">
 <input type="file" id="asset-file-input" accept="image/*,video/*" style="display:none">
 

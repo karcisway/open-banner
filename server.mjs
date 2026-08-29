@@ -14,7 +14,7 @@ import {
   repoRoot, resolveSafe, toRepoPath, saveFile, budgetReport, buildAdZip,
   generateImage, screenshot, listAds, listAssets, listTemplates, createAdFromTemplate, DEFAULT_BUDGET,
 } from './lib.mjs'
-import { presetsFor } from './animations.mjs'
+import { presetsFor } from './src/lib/animations.mjs'
 
 const port = Number(process.argv.find((a) => a.startsWith('--port='))?.slice(7)) || 8791
 
@@ -126,7 +126,7 @@ async function handleScreenshot(req, res) {
   const body = await readJsonBody(req)
   const { path: adPath, width = 300, height = 250, delayMs = 1500 } = body
   if (!adPath) return sendJson(res, 400, { ok: false, error: 'path is required' })
-  const out = body.out || `/ads-skill/open-banner/.shots/${path.basename(adPath, path.extname(adPath))}-${width}x${height}.png`
+  const out = body.out || `/.shots/${path.basename(adPath, path.extname(adPath))}-${width}x${height}.png`
   try {
     const p = await screenshot({
       url: `http://localhost:${port}${adPath}`,
@@ -166,7 +166,17 @@ async function handleExportZip(res, url) {
 
 async function handleStatic(res, pathname) {
   let full
-  try { full = resolveSafe(decodeURIComponent(pathname)) } catch { return send(res, 403, 'forbidden') }
+  try {
+    const decoded = decodeURIComponent(pathname)
+    if (decoded === '/' || decoded === '/index.html') full = path.join(repoRoot, 'dist', 'index.html')
+    else if (decoded.startsWith('/assets/')) {
+      const distRoot = path.resolve(repoRoot, 'dist')
+      const candidate = path.resolve(distRoot, decoded.slice(1))
+      if (candidate !== distRoot && !candidate.startsWith(distRoot + path.sep)) throw new Error('path escapes dist')
+      full = candidate
+    }
+    else full = resolveSafe(decoded)
+  } catch { return send(res, 403, 'forbidden') }
   try {
     const data = await readFile(full)
     send(res, 200, data, { 'content-type': mime[path.extname(full).toLowerCase()] || 'application/octet-stream' })
@@ -202,12 +212,6 @@ const server = createServer(async (req, res) => {
           return sendJson(res, 200, { ok: true, in: presetsFor('in'), out: presetsFor('out'), amb: presetsFor('amb') })
         case '/api/export-zip': return await handleExportZip(res, url)
       }
-      // the page loads editor.js relatively, so it only works under its own
-      // directory — send the bare root there instead of serving a broken copy
-      if (url.pathname === '/') {
-        res.writeHead(302, { location: '/ads-skill/open-banner/index.html' })
-        return res.end()
-      }
       return await handleStatic(res, url.pathname)
     }
     send(res, 405, 'method not allowed')
@@ -217,7 +221,7 @@ const server = createServer(async (req, res) => {
 })
 
 server.listen(port, () => {
-  console.log(`open-banner serving ${repoRoot} at http://localhost:${port}/ads-skill/open-banner/index.html`)
+  console.log(`open-banner serving ${repoRoot} at http://localhost:${port}/`)
   console.log(`  budget default: ${DEFAULT_BUDGET} bytes (Google Ads HTML5 cap)`)
-  console.log(`  MCP server: node ${toRepoPath(path.join(repoRoot, 'ads-skill/open-banner/mcp-server.mjs')).slice(1)}`)
+  console.log(`  MCP server: node ${toRepoPath(path.join(repoRoot, 'mcp-server.mjs')).slice(1)}`)
 })

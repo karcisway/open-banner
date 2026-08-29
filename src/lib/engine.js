@@ -2,10 +2,10 @@
 // and the CSS emitter with the MCP server — an agent's edit and a human's edit
 // produce the same file.
 
-import { presetsFor, defaultsFor, suggestedEase, ANIMS, keyframeBody } from '../../../animations.mjs'
+import { presetsFor, defaultsFor, suggestedEase, ANIMS, keyframeBody } from './animations.mjs'
 import {
   emptyState, buildCssBlock, applyStateToHtml, readStateFromHtml, mergeState, CSS_MARKER,
-} from '../../../emit.mjs'
+} from './emit.mjs'
 
 // Ported near-verbatim from the pre-Svelte editor.js. Svelte components
 // render the markup (real DOM, same ids); this module wires all the
@@ -3033,7 +3033,7 @@ async function saveToDisk() {
   saveStatus.className = ''
   try {
     const adPath = adPathInput.value.trim()
-    if (adPath.startsWith('/ads-skill/open-banner/templates/')) {
+    if (adPath.startsWith('/templates/')) {
       throw new Error('this is a starter template — click "Use template" to make an editable copy first')
     }
     const r1 = await postSave(adPath, serializedHtml(doc))

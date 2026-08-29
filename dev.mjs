@@ -26,7 +26,7 @@ const kids = []
 if (await portIsOpen(port)) {
   console.log(`bridge already running on ${port}; reusing it`)
 } else {
-  kids.push(spawn(process.execPath, [path.join(here, '..', 'server.mjs'), `--port=${port}`], { stdio: 'inherit' }))
+  kids.push(spawn(process.execPath, [path.join(here, 'server.mjs'), `--port=${port}`], { stdio: 'inherit' }))
 }
 kids.push(spawn(process.execPath, [viteBin], {
   stdio: 'inherit',

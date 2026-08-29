@@ -21,16 +21,14 @@ function fullReloadForLogic() {
   }
 }
 
-// Builds straight into ../ (ads-skill/open-banner/), overwriting the legacy
-// index.html in place with relative asset paths so server.mjs's static
-// handler needs zero changes. emptyOutDir stays false — that directory also
-// holds server.mjs, mcp-server.mjs, templates/, etc.
+// The root is the Vite project. Production output goes to dist/ so the source
+// tree can also keep server.mjs, mcp-server.mjs, templates/, and src/ beside it.
 export default defineConfig({
   plugins: [svelte(), fullReloadForLogic()],
   base: './',
   build: {
-    outDir: '../',
-    emptyOutDir: false,
+    outDir: 'dist',
+    emptyOutDir: true,
   },
   server: {
     port: 5173,
@@ -41,8 +39,8 @@ export default defineConfig({
     proxy: {
       '/api': { target: BRIDGE, changeOrigin: false },
       '/ads': { target: BRIDGE, changeOrigin: false },
-      '/ads-skill': { target: BRIDGE, changeOrigin: false },
-      '/google-ads': { target: BRIDGE, changeOrigin: false },
+      '/templates': { target: BRIDGE, changeOrigin: false },
+      '/.shots': { target: BRIDGE, changeOrigin: false },
     },
   },
 })
