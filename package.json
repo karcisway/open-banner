@@ -1,0 +1,10 @@
+{
+  "name": "open-banner",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "npm --prefix app run dev",
+    "build": "npm --prefix app run build",
+    "dev:server": "node server.mjs"
+  }
+}
