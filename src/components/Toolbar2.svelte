@@ -3,6 +3,7 @@
     <button class="btn small primary" id="save-disk-btn"><span class="tool-glyph">↓</span> Save</button>
     <span id="save-status"></span>
   </div>
+  <span id="mode-label" class="mode-label" aria-label="Storage mode"></span>
   <div class="toolbar-cluster export-actions">
     <span class="toolbar-label">Export</span>
     <button class="btn small" id="export-zip-btn"><span class="tool-glyph">↧</span> Ad zip</button>

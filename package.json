@@ -1,5 +1,6 @@
 {
   "name": "open-banner-editor",
+  "description": "A browser-based editor for building and fine-tuning HTML5 display ads.",
   "private": true,
   "version": "0.1.0",
   "type": "module",

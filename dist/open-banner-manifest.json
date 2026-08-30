@@ -1,0 +1,237 @@
+{
+  "ok": true,
+  "version": 1,
+  "templates": [
+    {
+      "name": "blank",
+      "label": "Blank",
+      "description": "An empty scene with no layers — pick the sizes you need, then add text and images yourself.",
+      "preview": "/templates/blank/300x250.html",
+      "sizes": [
+        "300x250"
+      ],
+      "bytes": 1066,
+      "files": [
+        "300x250.html"
+      ],
+      "fileBytes": [
+        {
+          "rel": "300x250.html",
+          "bytes": 900
+        }
+      ],
+      "assets": []
+    },
+    {
+      "name": "editorial-split",
+      "label": "Editorial split",
+      "description": "A quiet, magazine-like composition with a bold serif headline, a framed color panel, and a small conversion cue. Built to stay legible from square cards to tall towers.",
+      "preview": "/templates/editorial-split/300x250.html",
+      "sizes": [
+        "300x250",
+        "300x600",
+        "320x50",
+        "336x280",
+        "728x90"
+      ],
+      "bytes": 8893,
+      "files": [
+        "300x250.html",
+        "300x600.html",
+        "320x50.html",
+        "336x280.html",
+        "728x90.html",
+        "style.css"
+      ],
+      "fileBytes": [
+        {
+          "rel": "300x250.html",
+          "bytes": 1088
+        },
+        {
+          "rel": "300x600.html",
+          "bytes": 1088
+        },
+        {
+          "rel": "320x50.html",
+          "bytes": 1086
+        },
+        {
+          "rel": "336x280.html",
+          "bytes": 1088
+        },
+        {
+          "rel": "728x90.html",
+          "bytes": 1086
+        },
+        {
+          "rel": "style.css",
+          "bytes": 3206
+        }
+      ],
+      "assets": []
+    },
+    {
+      "name": "flat-stack",
+      "label": "Flat stack",
+      "description": "Every element is its own layer — brand, kicker, rule, headline, subline, CTA and badge sit side by side under the scene, never nested. Each one gets its own track, its own entrance and exit, and its own position at every size.",
+      "preview": "/templates/flat-stack/300x250.html",
+      "sizes": [
+        "300x250",
+        "300x600",
+        "320x50",
+        "336x280",
+        "728x90"
+      ],
+      "bytes": 53465,
+      "files": [
+        "300x250.html",
+        "300x600.html",
+        "320x50.html",
+        "336x280.html",
+        "728x90.html",
+        "assets/art.svg",
+        "main.js",
+        "style.css"
+      ],
+      "fileBytes": [
+        {
+          "rel": "300x250.html",
+          "bytes": 9333
+        },
+        {
+          "rel": "300x600.html",
+          "bytes": 9333
+        },
+        {
+          "rel": "320x50.html",
+          "bytes": 9331
+        },
+        {
+          "rel": "336x280.html",
+          "bytes": 9333
+        },
+        {
+          "rel": "728x90.html",
+          "bytes": 9331
+        },
+        {
+          "rel": "assets/art.svg",
+          "bytes": 1224
+        },
+        {
+          "rel": "main.js",
+          "bytes": 186
+        },
+        {
+          "rel": "style.css",
+          "bytes": 5088
+        }
+      ],
+      "assets": [
+        {
+          "path": "assets/art.svg",
+          "bytes": 1224
+        }
+      ]
+    },
+    {
+      "name": "mono-studio",
+      "label": "Mono studio",
+      "description": "A restrained, high-contrast studio card for premium products: oversized numbering, a paper cutout, and a single green action line.",
+      "preview": "/templates/mono-studio/300x250.html",
+      "sizes": [
+        "300x250",
+        "300x600",
+        "320x50",
+        "336x280",
+        "728x90"
+      ],
+      "bytes": 8176,
+      "files": [
+        "300x250.html",
+        "300x600.html",
+        "320x50.html",
+        "336x280.html",
+        "728x90.html",
+        "style.css"
+      ],
+      "fileBytes": [
+        {
+          "rel": "300x250.html",
+          "bytes": 1026
+        },
+        {
+          "rel": "300x600.html",
+          "bytes": 1013
+        },
+        {
+          "rel": "320x50.html",
+          "bytes": 1024
+        },
+        {
+          "rel": "336x280.html",
+          "bytes": 1026
+        },
+        {
+          "rel": "728x90.html",
+          "bytes": 1011
+        },
+        {
+          "rel": "style.css",
+          "bytes": 2867
+        }
+      ],
+      "assets": []
+    },
+    {
+      "name": "neon-grid",
+      "label": "Neon grid",
+      "description": "A high-energy, CSS-only launch card with luminous grid lines, a kinetic orb, oversized type, and a compact CTA that reflows cleanly into strips and towers.",
+      "preview": "/templates/neon-grid/300x250.html",
+      "sizes": [
+        "300x250",
+        "300x600",
+        "320x50",
+        "336x280",
+        "728x90"
+      ],
+      "bytes": 8618,
+      "files": [
+        "300x250.html",
+        "300x600.html",
+        "320x50.html",
+        "336x280.html",
+        "728x90.html",
+        "style.css"
+      ],
+      "fileBytes": [
+        {
+          "rel": "300x250.html",
+          "bytes": 1055
+        },
+        {
+          "rel": "300x600.html",
+          "bytes": 1042
+        },
+        {
+          "rel": "320x50.html",
+          "bytes": 1053
+        },
+        {
+          "rel": "336x280.html",
+          "bytes": 1055
+        },
+        {
+          "rel": "728x90.html",
+          "bytes": 1040
+        },
+        {
+          "rel": "style.css",
+          "bytes": 3141
+        }
+      ],
+      "assets": []
+    }
+  ]
+}

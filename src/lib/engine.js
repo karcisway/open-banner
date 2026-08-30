@@ -6,6 +6,10 @@ import { presetsFor, defaultsFor, suggestedEase, ANIMS, keyframeBody } from './a
 import {
   emptyState, buildCssBlock, applyStateToHtml, readStateFromHtml, mergeState, CSS_MARKER,
 } from './emit.mjs'
+import {
+  WEB_MODE, appUrl, bufferToDataUrl, fileToDataUrl, getWebFile, getWebProject, listWebAds, listWebFiles,
+  putWebFile, putWebProject, staticManifest, webAssets, webBudget, htmlWithBase,
+} from './web-storage.js'
 
 // Ported near-verbatim from the pre-Svelte editor.js. Svelte components
 // render the markup (real DOM, same ids); this module wires all the
@@ -85,6 +89,11 @@ const selPanel = $('sel-panel')
 const selTag = $('sel-tag')
 const exportOut = $('export-out')
 const saveStatus = $('save-status')
+const modeLabel = $('mode-label')
+if (modeLabel) {
+  modeLabel.textContent = WEB_MODE ? 'Web mode · IndexedDB' : 'Local bridge'
+  modeLabel.classList.toggle('web', WEB_MODE)
+}
 
 // --- styled confirm dialog (replaces native confirm(), which some embedding
 // browsers suppress silently — see delete-el-btn below) --------------------
@@ -203,7 +212,7 @@ function refreshPreviews() {
   // srcdoc iframes have no URL of their own, so relative assets/css/video
   // resolve against about:blank and 404 — give each a <base> back to the
   // ad's own folder so they load exactly like the main canvas does.
-  const baseHref = new URL(dirname(adPathInput.value.trim()) + '/', location.origin).href
+  const baseHref = doc.querySelector('#ob-web-base')?.getAttribute('href') || staticPath(dirname(adPathInput.value.trim()) + '/')
   const html = serializedHtml(doc).replace(/<head(\s[^>]*)?>/i, (m) => `${m}<base href="${baseHref}">`)
   mpList.innerHTML = ''
   for (const size of projectSizes()) {
@@ -467,6 +476,41 @@ function joinPath(dir, rel) {
 
 function relativeTo(dir, absPath) {
   return absPath.startsWith(dir + '/') ? absPath.slice(dir.length + 1) : absPath
+}
+
+function staticPath(path) {
+  return appUrl(path)
+}
+
+async function readAppText(path) {
+  if (WEB_MODE) {
+    const stored = await getWebFile(path)
+    if (stored !== null) return stored.content
+  }
+  const response = await fetch(staticPath(path))
+  if (!response.ok) throw new Error(`Could not load ${path} (${response.status})`)
+  return response.text()
+}
+
+async function copyTemplateToWeb(tpl, name) {
+  const safeName = String(name || '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')
+  if (!safeName) throw new Error('an ad name is required')
+  if (!/^[a-z0-9-]+$/.test(safeName)) throw new Error('bad ad name')
+  const dir = '/ads/' + safeName
+  if ((await listWebFiles(dir)).length) throw new Error(`${dir} already exists — pick another name`)
+  for (const relative of tpl.files || []) {
+    const source = `/templates/${tpl.name}/${relative}`
+    const response = await fetch(staticPath(source))
+    if (!response.ok) throw new Error(`Could not copy ${source}`)
+    const buffer = await response.arrayBuffer()
+    const isText = /\.(html?|css|mjs|js|json|txt|csv)$/i.test(relative)
+    const content = isText
+      ? new TextDecoder().decode(buffer)
+      : bufferToDataUrl(buffer, response.headers.get('content-type') || 'application/octet-stream')
+    await putWebFile(`${dir}/${relative}`, content, { bytes: buffer.byteLength })
+  }
+  await putWebProject(dir, { sourceBase: `/templates/${tpl.name}/`, template: tpl.name, label: tpl.label })
+  return { dir, entry: `${dir}/${tpl.sizes.slice().sort()[0]}.html` }
 }
 
 function round(n) {
@@ -2436,14 +2480,16 @@ function stopCardPreview() {
 
 async function refreshTemplates() {
   try {
-    const json = await (await fetch('/api/templates')).json()
+    const json = WEB_MODE
+      ? await staticManifest()
+      : await (await fetch('/api/templates')).json()
     if (!json.ok) throw new Error(json.error)
     templateList.innerHTML = ''
     for (const tpl of json.templates) {
       const card = document.createElement('div')
       card.className = 'template'
       card.innerHTML = `
-        <div class="tpl-thumb"><iframe src="${tpl.preview}" scrolling="no" tabindex="-1"></iframe></div>
+        <div class="tpl-thumb"><iframe src="${staticPath(tpl.preview)}" scrolling="no" tabindex="-1"></iframe></div>
         <div class="tpl-name">${tpl.label}</div>
         <div class="tpl-desc">${tpl.description}</div>
         <div class="tpl-sizes">${tpl.sizes.join(' · ')} · ${(tpl.bytes / 1024).toFixed(1)} KB</div>
@@ -2537,6 +2583,34 @@ async function newBlankProject() {
   if (!name) return
   const sizes = await sizePickerDialog()
   if (!sizes || !sizes.length) return
+  if (WEB_MODE) {
+    try {
+      const catalog = await staticManifest()
+      const blank = catalog.templates.find((tpl) => tpl.name === 'blank')
+      if (!blank) throw new Error('The blank template is missing from this build')
+      const created = await copyTemplateToWeb(blank, name)
+      adPathInput.value = created.entry
+      const entryLoaded = waitForFrameLoad()
+      load(created.entry)
+      await entryLoaded
+      state.sizes = sizes.map(({ w, h }) => ({ w, h }))
+      renderSizes()
+      for (const size of sizes) {
+        if (size.w === 300 && size.h === 250) continue
+        const sizeLoaded = waitForFrameLoad()
+        await createSizeFile(size)
+        await sizeLoaded
+      }
+      renderSizes()
+      saveStatus.textContent = `Created ${created.dir} — saved in this browser`
+      saveStatus.className = 'ok'
+      document.querySelector('#rail-tabs .btn[data-pane="assets"]').click()
+    } catch (err) {
+      saveStatus.textContent = 'Could not create: ' + err.message
+      saveStatus.className = 'bad'
+    }
+    return
+  }
   const res = await fetch('/api/new-ad', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -2569,6 +2643,20 @@ async function newBlankProject() {
 async function newAdFrom(tpl) {
   const name = prompt(`New creative from "${tpl.label}" — folder name under ads/:`, tpl.name + '-1')
   if (!name) return
+  if (WEB_MODE) {
+    try {
+      const created = await copyTemplateToWeb(tpl, name)
+      adPathInput.value = created.entry
+      load(created.entry)
+      saveStatus.textContent = `Created ${created.dir} — saved in this browser`
+      saveStatus.className = 'ok'
+      document.querySelector('#rail-tabs .btn[data-pane="assets"]').click()
+    } catch (err) {
+      saveStatus.textContent = 'Could not create: ' + err.message
+      saveStatus.className = 'bad'
+    }
+    return
+  }
   const res = await fetch('/api/new-ad', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -2589,7 +2677,22 @@ async function newAdFrom(tpl) {
 
 async function refreshAssets() {
   try {
-    const json = await (await fetch('/api/assets?dir=' + encodeURIComponent(adDir()))).json()
+    let json
+    if (WEB_MODE) {
+      let assets = await webAssets(adDir())
+      if (!assets.length && adDir().startsWith('/templates/')) {
+        const catalog = await staticManifest()
+        const templateName = adDir().split('/')[2]
+        const tpl = catalog.templates.find((item) => item.name === templateName)
+        assets = (tpl?.assets || []).map((asset) => ({
+          ...asset,
+          url: staticPath(`/templates/${templateName}/${asset.path}`),
+        }))
+      }
+      json = { ok: true, assets }
+    } else {
+      json = await (await fetch('/api/assets?dir=' + encodeURIComponent(adDir()))).json()
+    }
     if (!json.ok) throw new Error(json.error)
     assetGrid.innerHTML = ''
     for (const asset of json.assets) {
@@ -2667,6 +2770,14 @@ function placeAsset(relSrc, e) {
 }
 
 async function uploadFile(file) {
+  if (WEB_MODE) {
+    if (adDir().startsWith('/templates/')) return { ok: false, error: 'Use "Use template" to create an editable browser copy first.' }
+    const safeName = file.name.replace(/[^a-zA-Z0-9._-]+/g, '-')
+    const path = adDir() + '/assets/' + safeName
+    const content = await fileToDataUrl(file)
+    await putWebFile(path, content, { bytes: file.size, mime: file.type })
+    return { ok: true, path }
+  }
   const buf = new Uint8Array(await file.arrayBuffer())
   let bin = ''
   for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000))
@@ -2776,7 +2887,21 @@ let lastBudget = null
 
 async function refreshBudget() {
   try {
-    const json = await (await fetch(`/api/budget?dir=${encodeURIComponent(adDir())}&limit=${limitBytes()}`)).json()
+    let json
+    if (WEB_MODE) {
+      if (adDir().startsWith('/templates/')) {
+        const catalog = await staticManifest()
+        const templateName = adDir().split('/')[2]
+        const tpl = catalog.templates.find((item) => item.name === templateName)
+        const files = (tpl?.fileBytes || []).map((file) => ({ path: file.rel, bytes: file.bytes }))
+        const total = files.reduce((sum, file) => sum + file.bytes, 0)
+        json = { ok: true, total, limit: limitBytes(), pct: (total / limitBytes()) * 100, fileCount: files.length, files, excluded: [] }
+      } else {
+        json = await webBudget(adDir(), limitBytes())
+      }
+    } else {
+      json = await (await fetch(`/api/budget?dir=${encodeURIComponent(adDir())}&limit=${limitBytes()}`)).json()
+    }
     if (!json.ok) throw new Error(json.error)
     lastBudget = json
     const pct = Math.min(100, json.pct)
@@ -2820,7 +2945,9 @@ on($('load-btn'), 'click', async () => {
   if (loadMenu.hidden) return
   loadMenu.innerHTML = '<div class="pop-head">Loading…</div>'
   try {
-    const json = await (await fetch('/api/ads')).json()
+    const json = WEB_MODE
+      ? { ok: true, ads: await listWebAds() }
+      : await (await fetch('/api/ads')).json()
     loadMenu.innerHTML = ''
     const blankBtn = document.createElement('button')
     blankBtn.className = 'ad-item'
@@ -2874,6 +3001,22 @@ on(document, 'click', (e) => {
 /** Which sizes this creative has real files for, keyed "300x250". */
 async function refreshSizeFiles() {
   filesBySize = new Map()
+  if (WEB_MODE) {
+    try {
+      const stored = await listWebFiles(adDir())
+      for (const f of stored) {
+        const m = f.path.match(/(?:^|\/)(\d{2,4})x(\d{2,4})\.html?$/i)
+        if (m) filesBySize.set(`${m[1]}x${m[2]}`, f.path)
+      }
+      if (!stored.length && adDir().startsWith('/templates/')) {
+        const catalog = await staticManifest()
+        const templateName = adDir().split('/')[2]
+        const tpl = catalog.templates.find((item) => item.name === templateName)
+        for (const size of tpl?.sizes || []) filesBySize.set(size, `/templates/${templateName}/${size}.html`)
+      }
+    } catch {}
+    return
+  }
   try {
     const json = await (await fetch('/api/budget?dir=' + encodeURIComponent(adDir()) + '&all=1')).json()
     if (!json.ok) return
@@ -2886,10 +3029,20 @@ async function refreshSizeFiles() {
 
 // --- load / round-trip ------------------------------------------------------
 
-function load(path) {
+async function load(path) {
   clearSelection()
   clearHover()
-  frame.src = path
+  if (WEB_MODE) {
+    const stored = await getWebFile(path)
+    if (stored) {
+      const project = await getWebProject(dirname(path))
+      const basePath = project?.sourceBase || dirname(path) + '/'
+      frame.removeAttribute('src')
+      frame.srcdoc = htmlWithBase(stored.content, basePath)
+      return
+    }
+  }
+  frame.src = staticPath(path)
 }
 
 /** lib.mjs ships a `@media (prefers-reduced-motion: reduce)` rule that force-
@@ -2979,6 +3132,11 @@ function suggestGenOut() {
 }
 
 on($('gen-btn'), 'click', async () => {
+  if (WEB_MODE) {
+    genStatus.textContent = 'AI image generation needs the local Node bridge.'
+    genStatus.className = 'bad'
+    return
+  }
   const prompt = $('gen-prompt').value.trim()
   const outRel = genOutInput.value.trim()
   if (!prompt || !outRel) {
@@ -3027,6 +3185,11 @@ on($('gen-use-btn'), 'click', () => {
 
 on($('shot-btn'), 'click', async () => {
   const shotStatus = $('shot-status')
+  if (WEB_MODE) {
+    shotStatus.textContent = 'Capture needs the local Node bridge. Use HTML download for a browser copy.'
+    shotStatus.className = 'bad'
+    return
+  }
   if (!await saveToDisk()) return
   shotStatus.textContent = 'Rendering in headless Chrome…'
   shotStatus.className = ''
@@ -3055,12 +3218,17 @@ on($('shot-btn'), 'click', async () => {
 function serializedHtml(doc) {
   const clone = doc.documentElement.cloneNode(true)
   clone.querySelector('#editor-live')?.remove()
+  clone.querySelector('#ob-web-base')?.remove()
   clone.querySelectorAll('[contenteditable]').forEach((n) => n.removeAttribute('contenteditable'))
   state.timeline.duration = timelineDuration()
   return applyStateToHtml('<!doctype html>\n' + clone.outerHTML, state)
 }
 
 async function postSave(path, content) {
+  if (WEB_MODE) {
+    await putWebFile(path, content, { bytes: new Blob([content]).size, mime: 'text/html' })
+    return { ok: true, path }
+  }
   const res = await fetch('/api/save', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -3076,7 +3244,7 @@ async function retireLegacyCssBlock(doc, adPath) {
   if (!link) return
   const cssPath = joinPath(dirname(adPath), link.getAttribute('href'))
   let css = ''
-  try { css = await (await fetch(cssPath)).text() } catch { return }
+  try { css = await readAppText(cssPath) } catch { return }
   if (!css.includes(CSS_MARKER)) return
   await postSave(cssPath, css.split(CSS_MARKER)[0].replace(/\s+$/, '') + '\n')
 }
@@ -3099,13 +3267,13 @@ async function saveToDisk() {
     if ($('save-siblings').checked) {
       const siblings = await siblingHtmlPaths(adPath)
       for (const sib of siblings) {
-        const sibHtml = await (await fetch(sib)).text()
+        const sibHtml = await readAppText(sib)
         const r = await postSave(sib, applyStateToHtml(sibHtml, state))
         if (!r.ok) throw new Error(`${sib}: ${r.error}`)
       }
       note = ` (+${siblings.length} sibling size${siblings.length === 1 ? '' : 's'})`
     }
-    saveStatus.textContent = 'Saved ' + adPath + note
+    saveStatus.textContent = WEB_MODE ? 'Saved in this browser' + note : 'Saved ' + adPath + note
     saveStatus.className = 'ok'
     refreshBudget()
     return true
@@ -3117,6 +3285,12 @@ async function saveToDisk() {
 }
 
 async function siblingHtmlPaths(adPath) {
+  if (WEB_MODE) {
+    return (await listWebFiles(adDir()))
+      .filter((file) => /\.html?$/i.test(file.path))
+      .map((file) => file.path)
+      .filter((path) => path !== adPath)
+  }
   const json = await (await fetch('/api/budget?dir=' + encodeURIComponent(adDir()) + '&all=1')).json()
   if (!json.ok) return []
   return json.files
@@ -3271,6 +3445,11 @@ on($('download-html-btn'), 'click', () => {
 })
 
 on($('export-zip-btn'), 'click', async () => {
+  if (WEB_MODE) {
+    saveStatus.textContent = 'Ad zip needs the local Node bridge — HTML and Project downloads work here.'
+    saveStatus.className = 'bad'
+    return
+  }
   if (!await saveToDisk()) return
   await refreshBudget()
   if (lastBudget && !lastBudget.pass) {
@@ -3324,7 +3503,7 @@ on(projectFileInput, 'change', () => {
 
 // --- live reload when an agent (MCP) edits the same files -------------------
 
-try {
+if (!WEB_MODE) try {
   liveEvents = new EventSource('/api/events')
   on(liveEvents, 'message', (e) => {
     const data = JSON.parse(e.data)

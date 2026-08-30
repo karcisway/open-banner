@@ -1,5 +1,9 @@
 # Open Banner
 
+A browser-based editor for building and fine-tuning HTML5 display ads, with
+responsive previews, animation timelines, asset handling, and Google Ads size
+budget checks.
+
 A local editor for building and hand-tuning HTML5 display creatives — starter
 templates, layer list, keyframe timeline with in/out animations, asset library,
 resolution preview, inline text editing, ChatGPT-OAuth art generation, a live
@@ -28,6 +32,22 @@ file server can't: `/api/save`, `/api/upload`, `/api/generate`,
 `/api/screenshot`, `/api/assets`, `/api/templates`, `/api/new-ad`,
 `/api/budget`, `/api/export-zip`, and `/api/events` (live reload). Every path is rejected if it resolves outside the
 repo root.
+
+## Free web version
+
+The production build runs as a static site on GitHub Pages. In **Web mode**,
+creatives, edits, projects, and uploaded assets are stored in the browser's
+IndexedDB, so no server or paid database is required. The local Node bridge is
+still available for filesystem saves, ZIP exports, headless screenshots, and
+AI image generation.
+
+To publish it from GitHub, enable **Settings → Pages → GitHub Actions** once.
+Every push to `main` then builds and deploys `dist/` using
+[`.github/workflows/pages.yml`](.github/workflows/pages.yml). The site is
+available at `https://<account>.github.io/<repository>/`.
+
+The browser copy is private to each browser profile. Use **Project** or
+**HTML** in the toolbar to move work between browsers or download a creative.
 
 ## The window
 

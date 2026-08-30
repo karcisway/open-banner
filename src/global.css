@@ -131,6 +131,8 @@ input[type=text], input[type=number], select, textarea {
 #save-status { color: var(--dim); font-size: 12px; }
 #save-status.ok { color: var(--ok); }
 #save-status.bad { color: var(--bad); }
+.mode-label { color: var(--muted); font-size: 9px; letter-spacing: .04em; white-space: nowrap; }
+.mode-label.web { color: var(--ok); }
 
 /* size chips — the resolutions this project ships */
 #sizes { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
