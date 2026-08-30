@@ -17,6 +17,10 @@ import {
 import { presetsFor } from './src/lib/animations.mjs'
 
 const port = Number(process.argv.find((a) => a.startsWith('--port='))?.slice(7)) || 8791
+const identityHeaders = {
+  'x-openbanner': 'open-banner',
+  'x-openbanner-role': 'bridge',
+}
 
 const mime = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -36,7 +40,7 @@ async function readJsonBody(req) {
 }
 
 function send(res, status, body, headers = {}) {
-  res.writeHead(status, headers)
+  res.writeHead(status, { ...headers, ...identityHeaders })
   res.end(body)
 }
 
@@ -60,6 +64,7 @@ function handleEvents(req, res) {
     'content-type': 'text/event-stream',
     'cache-control': 'no-cache',
     connection: 'keep-alive',
+    ...identityHeaders,
   })
   res.write('retry: 2000\n\n')
   clients.add(res)
@@ -188,6 +193,14 @@ async function handleStatic(res, pathname) {
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost')
   try {
+    if (req.method === 'POST' && url.pathname === '/__openbanner_shutdown') {
+      send(res, 200, 'restarting\n')
+      setImmediate(() => {
+        for (const client of clients) { try { client.end() } catch {} }
+        server.close(() => process.exit(0))
+      })
+      return
+    }
     if (req.method === 'POST') {
       switch (url.pathname) {
         case '/api/generate': return await handleGenerate(req, res)

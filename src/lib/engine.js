@@ -10,8 +10,37 @@ import {
 // Ported near-verbatim from the pre-Svelte editor.js. Svelte components
 // render the markup (real DOM, same ids); this module wires all the
 // behavior against those ids exactly as before, once the DOM exists.
-export function initEngine() {
+//
+// The editor is intentionally imperative, so its listeners need a lifecycle
+// of their own when a Svelte component is hot-swapped. Keeping the disposer
+// here lets App.svelte tear down and rebind the engine without a page reload.
+let activeEngineDispose = null
+
+export function disposeEngine() {
+  activeEngineDispose?.()
+  activeEngineDispose = null
+}
+
+export function initEngine({ bootstrap = true } = {}) {
+disposeEngine()
 const $ = (id) => document.getElementById(id)
+const listeners = []
+let disposed = false
+const on = (target, type, listener, options) => {
+  if (!target?.addEventListener) return
+  target.addEventListener(type, listener, options)
+  listeners.push(() => target.removeEventListener(type, listener, typeof options === 'boolean' ? options : options?.capture))
+}
+let previewObserver = null
+let rulerObserver = null
+let liveEvents = null
+let hmrSnapshot = null
+try {
+  hmrSnapshot = window.__openBannerHmrSnapshot || null
+  delete window.__openBannerHmrSnapshot
+} catch {}
+const previousSession = !bootstrap ? hmrSnapshot : null
+let restoreHmrState = Boolean(previousSession)
 
 /**
  * Inline SVG icon set. Line icons on `currentColor` read at 14px in a way
@@ -96,8 +125,8 @@ function confirmDialog({ title, body, confirmLabel = 'Confirm' }) {
   })
 }
 
-let state = emptyState()
-let canvas = { w: 300, h: 250 }   // the size being previewed
+let state = previousSession?.state || emptyState()
+let canvas = previousSession?.canvas || { w: 300, h: 250 }   // the size being previewed
 let filesBySize = new Map()        // "300x250" -> repo path of that size's HTML
 let selectedEl = null
 let selectedSelector = null
@@ -107,7 +136,7 @@ let dragging = null
 let editingText = false
 let lastGeneratedRelSrc = null
 const hidden = new Set() // hidden while editing; never saved
-let visibleBoards = new Set() // sizeKey()s currently shown as artboards, Photoshop-style
+let visibleBoards = new Set(previousSession?.visibleBoards || []) // sizeKey()s currently shown as artboards, Photoshop-style
 let clickCycle = { x: -1, y: -1, stack: [], i: -1 } // repeat-click-in-place picks the next layer down, Blender-style
 
 // --- geometry / breakpoints -------------------------------------------------
@@ -713,7 +742,7 @@ function layersAtPoint(e, deep) {
   return out
 }
 
-hitLayer.addEventListener('mousemove', (e) => {
+on(hitLayer, 'mousemove', (e) => {
   const doc = frame.contentDocument
   if (!doc || dragging) return
   const el = layerFor(elementAt(e), e.altKey)
@@ -721,9 +750,9 @@ hitLayer.addEventListener('mousemove', (e) => {
   if (!hoverBox) { hoverBox = document.createElement('div'); stage.appendChild(hoverBox) }
   placeBox(hoverBox, boxFor(el), 'hover-outline', undefined, rotationOf(el))
 })
-hitLayer.addEventListener('mouseleave', clearHover)
+on(hitLayer, 'mouseleave', clearHover)
 
-hitLayer.addEventListener('dblclick', (e) => {
+on(hitLayer, 'dblclick', (e) => {
   const doc = frame.contentDocument
   const el = layerFor(elementAt(e), true)
   if (!doc || !isEditable(el, doc) || !isTextEditable(el)) return
@@ -756,7 +785,7 @@ function startTextEdit(el) {
   el.addEventListener('blur', commit)
 }
 
-hitLayer.addEventListener('mousedown', (e) => {
+on(hitLayer, 'mousedown', (e) => {
   if (editingText) return
   const doc = frame.contentDocument
   if (!doc) return
@@ -796,7 +825,7 @@ function beginDrag(e, el) {
   e.preventDefault()
 }
 
-window.addEventListener('mousemove', (e) => {
+on(window, 'mousemove', (e) => {
   if (!dragging) return
   const dxPct = ((e.clientX - dragging.startClientX) / dragging.sceneWidth) * 100
   const dyPct = ((e.clientY - dragging.startClientY) / dragging.sceneHeight) * 100
@@ -808,7 +837,7 @@ window.addEventListener('mousemove', (e) => {
   rebuildLive()
   requestAnimationFrame(syncSelectionOutline)
 })
-window.addEventListener('mouseup', () => { dragging = null })
+on(window, 'mouseup', () => { dragging = null })
 
 /** Layers picked with ctrl/⌘/shift, for Group. Always contains selectedEl. */
 let multi = new Set()
@@ -844,7 +873,7 @@ function selectElement(el) {
   renderTimeline()
 }
 
-$('sel-parent').addEventListener('click', () => {
+on($('sel-parent'), 'click', () => {
   if (selectedEl?.parentElement) selectElement(selectedEl.parentElement)
 })
 
@@ -985,9 +1014,9 @@ function staggerOpts() {
   }
 }
 
-$('split-lines-btn').addEventListener('click', () => selectedEl && splitText(selectedEl, 'lines'))
-$('split-words-btn').addEventListener('click', () => selectedEl && splitText(selectedEl, 'words'))
-$('unsplit-btn').addEventListener('click', () => {
+on($('split-lines-btn'), 'click', () => selectedEl && splitText(selectedEl, 'lines'))
+on($('split-words-btn'), 'click', () => selectedEl && splitText(selectedEl, 'words'))
+on($('unsplit-btn'), 'click', () => {
   if (!selectedEl) return
   unsplitText(selectedEl)
   state.text[selectedSelector] = selectedEl.innerHTML
@@ -995,7 +1024,7 @@ $('unsplit-btn').addEventListener('click', () => {
   rebuildLive()
 })
 
-$('stagger-btn').addEventListener('click', () => {
+on($('stagger-btn'), 'click', () => {
   const targets = staggerTargets()
   const n = staggerElements(targets, staggerOpts())
   if (!n) {
@@ -1009,7 +1038,7 @@ $('stagger-btn').addEventListener('click', () => {
   play()
 })
 
-$('stagger-clear-btn').addEventListener('click', () => {
+on($('stagger-clear-btn'), 'click', () => {
   for (const el of staggerTargets()) {
     const entry = entryFor(selectorFor(el))
     if (entry) { delete entry.in; delete entry.out }
@@ -1085,7 +1114,7 @@ function autoStage() {
   saveStatus.className = 'ok'
 }
 
-$('layers-stage-btn').addEventListener('click', autoStage)
+on($('layers-stage-btn'), 'click', autoStage)
 
 // --- adding elements --------------------------------------------------------
 
@@ -1139,17 +1168,17 @@ function addElement(kind, at) {
   }
 }
 
-$('add-text-btn').addEventListener('click', () => addElement('text'))
-$('add-button-btn').addEventListener('click', () => addElement('button'))
+on($('add-text-btn'), 'click', () => addElement('text'))
+on($('add-button-btn'), 'click', () => addElement('button'))
 
 /** ＋ Image asks for the picture first — an empty image layer is a dead end. */
-$('add-image-btn').addEventListener('click', () => {
+on($('add-image-btn'), 'click', () => {
   const picker = $('add-image-input')
   picker.value = ''
   picker.click()
 })
 
-$('add-image-input').addEventListener('change', async () => {
+on($('add-image-input'), 'change', async () => {
   const file = $('add-image-input').files[0]
   if (!file) return
   saveStatus.textContent = `Uploading ${file.name}…`
@@ -1181,7 +1210,7 @@ function deleteSelectedLayer() {
   rebuildLive()
 }
 
-deleteBtn.addEventListener('click', async () => {
+on(deleteBtn, 'click', async () => {
   if (!selectedEl) return
   // ob-text / ob-img are layers this editor itself added — safe to remove outright.
   // Anything else came from the template's own HTML, so it gets a confirm step —
@@ -1203,7 +1232,7 @@ deleteBtn.addEventListener('click', async () => {
 
 ;['p-left', 'p-top', 'p-width', 'p-height', 'p-rotate'].forEach((id) => {
   const key = id === 'p-rotate' ? 'rotate' : id.slice(2)
-  $(id).addEventListener('input', (e) => {
+  on($(id), 'input', (e) => {
     if (!selectedEl) return
     const entry = entryFor(selectedSelector, true)
     entry[key] = parseFloat(e.target.value) || 0
@@ -1213,7 +1242,7 @@ deleteBtn.addEventListener('click', async () => {
   })
 })
 
-$('reset-el').addEventListener('click', () => {
+on($('reset-el'), 'click', () => {
   if (!selectedEl) return
   delete state.overrides[currentBp()][selectedSelector]
   rebuildLive()
@@ -1309,7 +1338,7 @@ function previewSlot(slot) {
 }
 
 for (const slot of ['in', 'out', 'amb']) {
-  $(`${slot}-preset`).addEventListener('change', () => {
+  on($(`${slot}-preset`), 'change', () => {
     const preset = $(`${slot}-preset`).value
     const ease = suggestedEase(preset)
     const easeSelect = $(`${slot}-ease`)
@@ -1334,8 +1363,8 @@ for (const slot of ['in', 'out', 'amb']) {
   for (const field of ['delay', 'duration', 'ease']) {
     const input = $(`${slot}-${field}`)
     if (!input) continue // the ambient slot carries the preset's own easing
-    input.addEventListener('input', () => commitAnim(slot))
-    input.addEventListener('change', () => commitAnim(slot))
+    on(input, 'input', () => commitAnim(slot))
+    on(input, 'change', () => commitAnim(slot))
   }
 }
 
@@ -1361,13 +1390,13 @@ function loadFieldsForSelection() {
   if ($('animations-pane').style.display !== 'none') renderAnimationsPane()
 }
 
-$('preview-el-btn').addEventListener('click', () => {
+on($('preview-el-btn'), 'click', () => {
   const entry = entryFor(selectedSelector) || {}
   seek(Math.max(0, (entry.in?.delay ?? 0) - 150))
   play()
 })
 
-$('img-src').addEventListener('change', (e) => {
+on($('img-src'), 'change', (e) => {
   if (!selectedEl || selectedEl.tagName !== 'IMG') return
   const val = e.target.value.trim()
   state.images[selectedSelector] = val
@@ -1428,13 +1457,14 @@ function renderLayers() {
     const row = document.createElement('div')
     row.className = 'layer-row' + (part ? ' part' : '')
       + (el === selectedEl ? ' selected' : '') + (multi.size > 1 && multi.has(el) ? ' co-selected' : '')
+    row.dataset.layerKey = sel
     row.innerHTML = `
       <button class="eye${hidden.has(sel) ? ' off' : ''}" title="Show / hide while editing">${hidden.has(sel) ? ICONS.eyeOff : ICONS.eye}</button>
       <span class="ltype" title="${typeIconFor(el).title}">${typeIconFor(el).icon}</span>
       <span class="lname" title="${sel}">${labelFor(el)}</span>
       ${part ? '' : `<button class="restack" title="Drag to restack — up is in front">${ICONS.drag}</button>`}
     `
-    row.querySelector('.lname').addEventListener('click', (e) => {
+      row.querySelector('.lname').addEventListener('click', (e) => {
       // ctrl/⌘/shift builds up a set to group; a plain click replaces it
       if ((e.ctrlKey || e.metaKey || e.shiftKey) && !part) {
         if (selectedEl) multi.add(selectedEl)
@@ -1452,8 +1482,7 @@ function renderLayers() {
     })
     if (!part) {
       row.dataset.topIndex = topIndex
-      row.querySelector('.restack')
-        .addEventListener('pointerdown', (e) => startLayerDrag(e, tops, topIndex))
+      row.querySelector('.restack').addEventListener('pointerdown', (e) => startLayerDrag(e, tops, topIndex))
     }
     layersList.appendChild(row)
   })
@@ -1506,7 +1535,7 @@ function restack(sorted) {
   syncSelectionOutline()
 }
 
-$('layers-text-front-btn').addEventListener('click', () => {
+on($('layers-text-front-btn'), 'click', () => {
   const rank = (el) => {
     const cls = el.classList[0] || ''
     if (['copy', 'brand', 'cta', 'ob-text'].includes(cls)) return 2
@@ -1527,17 +1556,34 @@ let playStartedAt = 0
 let playFrom = 0
 let cursor = 0
 const loopMark = $('loop-mark')
+let syncingTimelineScroll = false
 
-// #tl-ruler must be exactly as tall as #tl-transport (the two-row transport
-// bar on the left) — they're each column headers above lists whose scroll is
-// synced 1:1 (layers-list <-> tl-tracks). A fixed ruler height that doesn't
-// match the transport's real rendered height pushes every track row out of
-// line with its layer row by the difference. Measure instead of guessing.
+/**
+ * The layer names and tracks are rendered in separate columns so the track
+ * area can scroll horizontally. Their vertical scroll position is still one
+ * shared timeline position; keep the hand-off guarded so a browser does not
+ * bounce between the two scroll containers while it dispatches scroll events.
+ */
+function syncTimelineScroll(source) {
+  if (syncingTimelineScroll) return
+  const maxLayersScroll = Math.max(0, layersList.scrollHeight - layersList.clientHeight)
+  const maxTracksScroll = Math.max(0, tracks.scrollHeight - tracks.clientHeight)
+  const nextTop = Math.max(0, Math.min(source.scrollTop, maxLayersScroll, maxTracksScroll))
+  if (layersList.scrollTop === nextTop && tracks.scrollTop === nextTop) return
+  syncingTimelineScroll = true
+  layersList.scrollTop = nextTop
+  tracks.scrollTop = nextTop
+  syncingTimelineScroll = false
+}
+
+// The transport is a full-width timeline header. The ruler keeps its own
+// compact height so its tracks stay aligned with the layer rows below.
 const tlTransport = $('tl-transport')
 function syncRulerHeight() {
-  ruler.style.height = tlTransport.offsetHeight + 'px'
+  ruler.style.height = ''
 }
-new ResizeObserver(syncRulerHeight).observe(tlTransport)
+rulerObserver = new ResizeObserver(syncRulerHeight)
+rulerObserver.observe(tlTransport)
 syncRulerHeight()
 
 function timelineDuration() {
@@ -1575,7 +1621,7 @@ function rescaleTimeline(factor) {
   }
 }
 
-$('tl-duration').addEventListener('change', () => {
+on($('tl-duration'), 'change', () => {
   const next = timelineDuration()
   const factor = lastDuration > 0 ? next / lastDuration : 1
   state.timeline.duration = next
@@ -1738,6 +1784,7 @@ function renderTimeline() {
 
     const track = document.createElement('div')
     track.className = 'track' + (part ? ' part' : '') + (el === selectedEl ? ' selected' : '')
+    track.dataset.layerKey = sel
     track.style.width = contentWidth() + 'px'
     // the bare space left of the bar is the layer simply not on screen yet —
     // give it a tooltip too, since the clip element that explains this on
@@ -1856,6 +1903,7 @@ function renderTimeline() {
   tail.style.width = (contentWidth() - msToPx(timelineDuration())) + 'px'
   tail.style.height = deadHeight + 'px'
   tracks.appendChild(tail)
+  syncTimelineScroll(tracks)
   positionPlayhead()
 }
 
@@ -1993,8 +2041,8 @@ function ungroupSelection() {
   saveStatus.className = 'ok'
 }
 
-$('group-btn').addEventListener('click', groupSelection)
-$('ungroup-btn').addEventListener('click', ungroupSelection)
+$('group-btn') && on($('group-btn'), 'click', groupSelection)
+$('ungroup-btn') && on($('ungroup-btn'), 'click', ungroupSelection)
 
 function clearAnim(sel, slot) {
   const entry = entryFor(sel)
@@ -2245,7 +2293,7 @@ function syncLoopUi() {
   if (over) saveStatus.textContent = `Motion runs ${(previewLength() / 1000).toFixed(1)}s — over Google's 30s cap.`
 }
 
-$('tl-loop').addEventListener('click', () => {
+on($('tl-loop'), 'click', () => {
   // a fresh mark lands at the settled frame: the loop body is the part of the
   // ad that has already played itself in, which is what you want repeating
   state.timeline.loopEnd = loopEndMs() ? 0 : Math.max(500, Math.round(timelineDuration() * 0.6))
@@ -2254,13 +2302,13 @@ $('tl-loop').addEventListener('click', () => {
   rebuildLive()
 })
 
-$('tl-loop-count').addEventListener('change', () => {
+on($('tl-loop-count'), 'change', () => {
   state.timeline.loops = parseInt($('tl-loop-count').value, 10) || 0
   syncLoopUi()
   rebuildLive()
 })
 
-loopMark.addEventListener('pointerdown', (e) => {
+on(loopMark, 'pointerdown', (e) => {
   e.preventDefault()
   const move = (ev) => {
     const ms = pxToMs(ev.clientX - tracks.getBoundingClientRect().left + tracks.scrollLeft)
@@ -2272,26 +2320,29 @@ loopMark.addEventListener('pointerdown', (e) => {
   trackPointer(e, move, () => { syncLoopUi(); rebuildLive() }, loopMark)
 })
 
-$('tl-play').addEventListener('click', () => (playing ? pause() : play()))
-$('tl-stop').addEventListener('click', () => { pause(); seek(0) })
-$('tl-settle').addEventListener('click', () => { pause(); seek(settleTime()) })
-ruler.addEventListener('mousedown', (e) => {
+on($('tl-play'), 'click', () => (playing ? pause() : play()))
+on($('tl-stop'), 'click', () => { pause(); seek(0) })
+on($('tl-settle'), 'click', () => { pause(); seek(settleTime()) })
+on(ruler, 'mousedown', (e) => {
   pause()
   seek(pxToMs(e.clientX - ruler.getBoundingClientRect().left + tracks.scrollLeft))
 })
-tracks.addEventListener('scroll', () => { syncRulerScroll(); positionPlayhead() })
-$('tl-zoom-in').addEventListener('click', () => setZoom(zoom * 1.5))
-$('tl-zoom-out').addEventListener('click', () => setZoom(zoom / 1.5))
-$('tl-zoom-fit').addEventListener('click', () => setZoom(1))
+on(tracks, 'scroll', () => {
+  syncTimelineScroll(tracks)
+  syncRulerScroll()
+  positionPlayhead()
+})
+on($('tl-zoom-in'), 'click', () => setZoom(zoom * 1.5))
+on($('tl-zoom-out'), 'click', () => setZoom(zoom / 1.5))
+on($('tl-zoom-fit'), 'click', () => setZoom(1))
 // ctrl/cmd + wheel over the tracks zooms, like every other timeline
-tracks.addEventListener('wheel', (e) => {
+on(tracks, 'wheel', (e) => {
   if (!e.ctrlKey && !e.metaKey) return
   e.preventDefault()
   setZoom(zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15))
 }, { passive: false })
-window.addEventListener('resize', renderTimeline)
-tracks.addEventListener('scroll', () => { layersList.scrollTop = tracks.scrollTop })
-layersList.addEventListener('scroll', () => { tracks.scrollTop = layersList.scrollTop })
+on(window, 'resize', renderTimeline)
+on(layersList, 'scroll', () => syncTimelineScroll(layersList))
 
 // --- left rail: templates + assets ------------------------------------------
 
@@ -2303,7 +2354,7 @@ function adDir() {
 }
 
 document.querySelectorAll('#rail-tabs .btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
+  on(btn, 'click', () => {
     document.querySelectorAll('#rail-tabs .btn').forEach((b) => b.classList.toggle('active', b === btn))
     $('templates-pane').style.display = btn.dataset.pane === 'templates' ? 'flex' : 'none'
     $('assets-pane').style.display = btn.dataset.pane === 'assets' ? 'flex' : 'none'
@@ -2630,18 +2681,18 @@ async function uploadFile(file) {
 const hasAsset = (e) => [...(e.dataTransfer?.types || [])].some((t) => t === 'application/x-ob-asset' || t === 'Files')
 
 for (const type of ['dragenter', 'dragover']) {
-  hitLayer.addEventListener(type, (e) => {
+  on(hitLayer, type, (e) => {
     if (!hasAsset(e)) return
     e.preventDefault()
     e.dataTransfer.dropEffect = 'copy'
     hitLayer.classList.add('drop')
   })
 }
-hitLayer.addEventListener('dragleave', (e) => {
+on(hitLayer, 'dragleave', (e) => {
   if (e.target === hitLayer) hitLayer.classList.remove('drop')
 })
 
-hitLayer.addEventListener('drop', async (e) => {
+on(hitLayer, 'drop', async (e) => {
   if (!hasAsset(e)) return
   e.preventDefault()
   hitLayer.classList.remove('drop')
@@ -2672,17 +2723,17 @@ hitLayer.addEventListener('drop', async (e) => {
 // first; useful for text/data files that have no layer to replace anyway
 const assetsPane = $('assets-pane')
 for (const type of ['dragenter', 'dragover']) {
-  assetsPane.addEventListener(type, (e) => {
+  on(assetsPane, type, (e) => {
     if (![...(e.dataTransfer?.types || [])].includes('Files')) return
     e.preventDefault()
     e.dataTransfer.dropEffect = 'copy'
     assetsPane.classList.add('drop')
   })
 }
-assetsPane.addEventListener('dragleave', (e) => {
+on(assetsPane, 'dragleave', (e) => {
   if (e.target === assetsPane) assetsPane.classList.remove('drop')
 })
-assetsPane.addEventListener('drop', async (e) => {
+on(assetsPane, 'drop', async (e) => {
   if (![...(e.dataTransfer?.types || [])].includes('Files')) return
   e.preventDefault()
   assetsPane.classList.remove('drop')
@@ -2700,9 +2751,9 @@ assetsPane.addEventListener('drop', async (e) => {
   refreshBudget()
 })
 
-$('asset-refresh-btn').addEventListener('click', refreshAssets)
-$('asset-upload-btn').addEventListener('click', () => $('asset-file-input').click())
-$('asset-file-input').addEventListener('change', async () => {
+on($('asset-refresh-btn'), 'click', refreshAssets)
+on($('asset-upload-btn'), 'click', () => $('asset-file-input').click())
+on($('asset-file-input'), 'change', async () => {
   const file = $('asset-file-input').files[0]
   if (!file) return
   const json = await uploadFile(file)
@@ -2748,12 +2799,12 @@ function togglePopover(el, others = []) {
   el.hidden = !el.hidden
 }
 
-budgetRing.addEventListener('click', () => {
+on(budgetRing, 'click', () => {
   togglePopover($('budget-pop'), [$('load-menu')])
   if (!$('budget-pop').hidden) refreshBudget()
 })
 
-$('budget-limit').addEventListener('change', () => {
+on($('budget-limit'), 'change', () => {
   localStorage.setItem('ob-budget-kb', $('budget-limit').value)
   refreshBudget()
 })
@@ -2764,7 +2815,7 @@ if (savedLimit) $('budget-limit').value = savedLimit
 
 const loadMenu = $('load-menu')
 
-$('load-btn').addEventListener('click', async () => {
+on($('load-btn'), 'click', async () => {
   togglePopover(loadMenu, [$('budget-pop')])
   if (loadMenu.hidden) return
   loadMenu.innerHTML = '<div class="pop-head">Loading…</div>'
@@ -2813,7 +2864,7 @@ $('load-btn').addEventListener('click', async () => {
   }
 })
 
-document.addEventListener('click', (e) => {
+on(document, 'click', (e) => {
   if (!e.target.closest('.menu-anchor')) {
     loadMenu.hidden = true
     $('budget-pop').hidden = true
@@ -2861,10 +2912,11 @@ function neutralizeReducedMotion(doc) {
   }
 }
 
-frame.addEventListener('load', async () => {
+on(frame, 'load', async () => {
   const doc = frame.contentDocument
   neutralizeReducedMotion(doc)
-  state = readStateFromHtml(doc.documentElement.outerHTML) || emptyState()
+  if (restoreHmrState) restoreHmrState = false
+  else state = readStateFromHtml(doc.documentElement.outerHTML) || emptyState()
   hidden.clear()
   addedCount = 0
   lastGeneratedRelSrc = null
@@ -2879,6 +2931,7 @@ frame.addEventListener('load', async () => {
   $('tl-loop-count').value = String(state.timeline?.loops ?? 0)
   syncLoopUi()
   await refreshSizeFiles()
+  if (disposed) return
   const declared = (doc.querySelector('meta[name="ad.size"]')?.content || '').match(/width=(\d+),height=(\d+)/)
   const next = pendingDims || (declared ? { w: +declared[1], h: +declared[2] } : currentDims())
   pendingDims = null
@@ -2892,9 +2945,11 @@ frame.addEventListener('load', async () => {
   // off-screen or transparent
   requestAnimationFrame(() => seek(settleTime()))
   doc.__mpObserver?.disconnect()
+  previewObserver?.disconnect()
   const mo = new MutationObserver(scheduleRefreshPreviews)
   mo.observe(doc.body, { attributes: true, childList: true, subtree: true, characterData: true })
   doc.__mpObserver = mo
+  previewObserver = mo
   if (!visibleBoards.size) visibleBoards.add(sizeKey(canvas.w, canvas.h))
   scheduleRefreshPreviews()
 })
@@ -2923,7 +2978,7 @@ function suggestGenOut() {
   genOutInput.value = 'assets/generated-' + Date.now() + '.png'
 }
 
-$('gen-btn').addEventListener('click', async () => {
+on($('gen-btn'), 'click', async () => {
   const prompt = $('gen-prompt').value.trim()
   const outRel = genOutInput.value.trim()
   if (!prompt || !outRel) {
@@ -2962,7 +3017,7 @@ $('gen-btn').addEventListener('click', async () => {
   }
 })
 
-$('gen-use-btn').addEventListener('click', () => {
+on($('gen-use-btn'), 'click', () => {
   if (!selectedEl || selectedEl.tagName !== 'IMG' || !lastGeneratedRelSrc) return
   $('img-src').value = lastGeneratedRelSrc
   $('img-src').dispatchEvent(new Event('change', { bubbles: true }))
@@ -2970,7 +3025,7 @@ $('gen-use-btn').addEventListener('click', () => {
 
 // --- headless screenshot ----------------------------------------------------
 
-$('shot-btn').addEventListener('click', async () => {
+on($('shot-btn'), 'click', async () => {
   const shotStatus = $('shot-status')
   if (!await saveToDisk()) return
   shotStatus.textContent = 'Rendering in headless Chrome…'
@@ -3070,7 +3125,7 @@ async function siblingHtmlPaths(adPath) {
     .filter((p) => p !== adPath)
 }
 
-$('save-disk-btn').addEventListener('click', saveToDisk)
+on($('save-disk-btn'), 'click', saveToDisk)
 
 // --- in-browser code bridge -------------------------------------------------
 // This is intentionally a small, explicit surface rather than exposing the
@@ -3183,19 +3238,19 @@ async function runCode() {
 }
 
 codeEditor.value = CODE_EXAMPLE
-$('code-btn').addEventListener('click', () => {
+on($('code-btn'), 'click', () => {
   codeOverlay.hidden = false
   codeEditor.focus()
 })
-$('code-close').addEventListener('click', () => { codeOverlay.hidden = true })
-$('code-run').addEventListener('click', runCode)
-$('code-reset').addEventListener('click', () => {
+$('code-close') && on($('code-close'), 'click', () => { codeOverlay.hidden = true })
+$('code-run') && on($('code-run'), 'click', runCode)
+$('code-reset') && on($('code-reset'), 'click', () => {
   codeEditor.value = CODE_EXAMPLE
   codeOutput.textContent = 'Example restored.'
   setCodeMessage('Ready')
 })
-codeOverlay.addEventListener('click', (e) => { if (e.target === codeOverlay) codeOverlay.hidden = true })
-document.addEventListener('keydown', (e) => {
+on(codeOverlay, 'click', (e) => { if (e.target === codeOverlay) codeOverlay.hidden = true })
+on(document, 'keydown', (e) => {
   if (e.key === 'Escape' && !codeOverlay.hidden) codeOverlay.hidden = true
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !codeOverlay.hidden) { e.preventDefault(); runCode() }
 })
@@ -3209,13 +3264,13 @@ function downloadBlob(filename, content, type) {
   setTimeout(() => URL.revokeObjectURL(url), 2000)
 }
 
-$('download-html-btn').addEventListener('click', () => {
+on($('download-html-btn'), 'click', () => {
   const doc = frame.contentDocument
   if (!doc) return
   downloadBlob(adPathInput.value.trim().split('/').pop() || 'ad.html', serializedHtml(doc), 'text/html')
 })
 
-$('export-zip-btn').addEventListener('click', async () => {
+on($('export-zip-btn'), 'click', async () => {
   if (!await saveToDisk()) return
   await refreshBudget()
   if (lastBudget && !lastBudget.pass) {
@@ -3231,16 +3286,16 @@ $('export-zip-btn').addEventListener('click', async () => {
   window.location.href = '/api/export-zip?dir=' + encodeURIComponent(adDir())
 })
 
-$('copy-btn').addEventListener('click', () => navigator.clipboard.writeText(exportOut.value).catch(() => {}))
+on($('copy-btn'), 'click', () => navigator.clipboard.writeText(exportOut.value).catch(() => {}))
 
-$('export-project-btn').addEventListener('click', () => {
+on($('export-project-btn'), 'click', () => {
   const { w, h } = currentDims()
   downloadBlob('open-banner-project.json', JSON.stringify({ adPath: adPathInput.value.trim(), w, h, state }, null, 2), 'application/json')
 })
 
 const projectFileInput = $('project-file-input')
-$('load-disk-btn').addEventListener('click', () => projectFileInput.click())
-projectFileInput.addEventListener('change', () => {
+on($('load-disk-btn'), 'click', () => projectFileInput.click())
+on(projectFileInput, 'change', () => {
   const file = projectFileInput.files[0]
   if (!file) return
   const reader = new FileReader()
@@ -3270,8 +3325,8 @@ projectFileInput.addEventListener('change', () => {
 // --- live reload when an agent (MCP) edits the same files -------------------
 
 try {
-  const events = new EventSource('/api/events')
-  events.addEventListener('message', (e) => {
+  liveEvents = new EventSource('/api/events')
+  on(liveEvents, 'message', (e) => {
     const data = JSON.parse(e.data)
     if (data.type === 'asset') { refreshAssets(); refreshBudget(); return }
     if (data.type === 'ad-created') { refreshTemplates(); return }
@@ -3286,16 +3341,16 @@ try {
 // --- timeline panel resize --------------------------------------------------
 
 let resizing = null
-$('tl-grip').addEventListener('mousedown', (e) => {
+on($('tl-grip'), 'mousedown', (e) => {
   resizing = { axis: 'y', startY: e.clientY, startH: $('timeline-panel').offsetHeight }
   e.preventDefault()
 })
 // long layer names need room, so the layer column is draggable too
-$('tl-vgrip').addEventListener('mousedown', (e) => {
+on($('tl-vgrip'), 'mousedown', (e) => {
   resizing = { axis: 'x', startX: e.clientX, startW: $('tl-left').offsetWidth }
   e.preventDefault()
 })
-window.addEventListener('mousemove', (e) => {
+on(window, 'mousemove', (e) => {
   if (!resizing) return
   if (resizing.axis === 'y') {
     $('timeline-panel').style.height = Math.max(120, Math.min(520, resizing.startH - (e.clientY - resizing.startY))) + 'px'
@@ -3304,11 +3359,11 @@ window.addEventListener('mousemove', (e) => {
   }
   renderTimeline()
 })
-window.addEventListener('mouseup', () => { resizing = null })
+on(window, 'mouseup', () => { resizing = null })
 
 // --- keyboard ---------------------------------------------------------------
 
-window.addEventListener('keydown', (e) => {
+on(window, 'keydown', (e) => {
   if (editingText || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '')) return
   if (e.key === ' ') { e.preventDefault(); playing ? pause() : play(); return }
   if (e.key === 'Escape') { clearSelection(); return }
@@ -3333,9 +3388,33 @@ window.addEventListener('keydown', (e) => {
   requestAnimationFrame(syncSelectionOutline)
 })
 
+// HMR lifecycle --------------------------------------------------------------
+// Keep the editor model alive across a Svelte component swap. The DOM is
+// refreshed by Svelte, then App.svelte calls initEngine({ bootstrap: false })
+// and the next iframe load reapplies this in-memory state.
+activeEngineDispose = () => {
+  disposed = true
+  playing = false
+  resizing = null
+  clearTimeout(mpTimer)
+  clearTimeout(previewTimer)
+  rulerObserver?.disconnect()
+  previewObserver?.disconnect()
+  liveEvents?.close()
+  for (const remove of listeners.splice(0)) remove()
+  try {
+    window.__openBannerHmrSnapshot = {
+      state,
+      canvas,
+      visibleBoards: [...visibleBoards],
+      activePath: adPathInput.value.trim(),
+    }
+  } catch {}
+}
+
 // initial
-setDims(300, 250)
+setDims(canvas.w, canvas.h)
 refreshTemplates()
-load(adPathInput.value.trim())
+load(previousSession?.activePath || adPathInput.value.trim())
 
 }

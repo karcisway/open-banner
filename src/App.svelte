@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte'
-  import { initEngine } from './lib/engine.js'
+  import { disposeEngine, initEngine } from './lib/engine.js'
   import Toolbar from './components/Toolbar.svelte'
   import Toolbar2 from './components/Toolbar2.svelte'
   import LeftRail from './components/LeftRail.svelte'
@@ -10,8 +10,23 @@
   import ConfirmModal from './components/ConfirmModal.svelte'
   import CodePanel from './components/CodePanel.svelte'
 
+  if (import.meta.hot && !import.meta.hot.data.engineUpdateListener) {
+    const restartEngine = () => {
+      clearTimeout(import.meta.hot.data.engineRestartTimer)
+      import.meta.hot.data.engineRestartTimer = setTimeout(() => {
+        disposeEngine()
+        initEngine({ bootstrap: false })
+      }, 80)
+    }
+    import.meta.hot.data.engineUpdateListener = restartEngine
+    import.meta.hot.on('open-banner:svelte-update', restartEngine)
+  }
+
   onMount(() => {
-    initEngine()
+    const firstMount = !import.meta.hot?.data.engineMounted
+    initEngine({ bootstrap: firstMount })
+    if (import.meta.hot) import.meta.hot.data.engineMounted = true
+    return () => disposeEngine()
   })
 </script>
 

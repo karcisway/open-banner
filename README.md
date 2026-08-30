@@ -18,7 +18,10 @@ npm run dev
 ```
 
 Then open `http://localhost:5173/`. The bridge runs on port 8791 behind the
-dev server. (Custom bridge port: `node server.mjs --port=8080`.)
+dev server. `npm run dev` identifies its bridge and Vite ports with an
+`X-OpenBanner` response header: an existing OpenBanner process is restarted,
+while an unrelated process is left alone and the next port is tried. Custom
+ports are available with `npm run dev -- --port=8080 --vite-port=5174`.
 
 The bridge server serves the repo same-origin and adds the endpoints a static
 file server can't: `/api/save`, `/api/upload`, `/api/generate`,
