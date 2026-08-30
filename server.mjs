@@ -12,7 +12,7 @@ import path from 'node:path'
 import { createServer } from 'node:http'
 import {
   repoRoot, resolveSafe, toRepoPath, saveFile, budgetReport, buildAdZip,
-  generateImage, screenshot, listAds, listAssets, listTemplates, createAdFromTemplate, DEFAULT_BUDGET,
+  generateImage, screenshot, validateAd, listAds, listAssets, listTemplates, createAdFromTemplate, DEFAULT_BUDGET,
 } from './lib.mjs'
 import { presetsFor } from './src/lib/animations.mjs'
 
@@ -143,6 +143,21 @@ async function handleScreenshot(req, res) {
   }
 }
 
+async function handleValidate(res, url) {
+  try {
+    const dir = resolveSafe(url.searchParams.get('dir') || '')
+    const delayMs = Math.max(0, Number(url.searchParams.get('delayMs')) || 100)
+    const tolerance = Math.max(0, Number(url.searchParams.get('tolerance')) || 1)
+    sendJson(res, 200, { ok: true, ...await validateAd(dir, {
+      delayMs,
+      tolerance,
+      baseUrl: 'http://localhost:' + port,
+    }) })
+  } catch (err) {
+    sendJson(res, 400, { ok: false, error: String(err.message || err) })
+  }
+}
+
 async function handleNewAd(req, res) {
   const { template, name } = await readJsonBody(req)
   try {
@@ -219,6 +234,7 @@ const server = createServer(async (req, res) => {
         case '/api/events': return handleEvents(req, res)
         case '/api/budget': return await handleBudget(res, url)
         case '/api/assets': return await handleAssets(res, url)
+        case '/api/validate': return await handleValidate(res, url)
         case '/api/ads': return sendJson(res, 200, { ok: true, ads: await listAds() })
         case '/api/templates': return sendJson(res, 200, { ok: true, templates: await listTemplates() })
         case '/api/animations':

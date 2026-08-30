@@ -286,6 +286,20 @@ reloads itself — so you can watch a model work.
 Chrome/Edge install; point `OPEN_BANNER_CHROME` at the binary if it isn't in the
 usual place, and `OPEN_BANNER_PORT` at the bridge if you moved it.
 
+The Validate action and the MCP validate_ad tool render every declared size in
+the creative, then report visible text layers that overlap or are clipped by
+the ad viewport or an overflow ancestor. It measures the browser's actual
+text-node rectangles, so it catches collisions caused by wrapping and font
+metrics before an export is handed off. Each returned layer includes browser
+CSS-pixel `x`, `y`, `w`, and `h` coordinates (also grouped under `box`), while
+text layers additionally include their measured `contentBox`.
+
+The editor opens every declared size as a live, editable board by default. The
+boards are fitted visually with an outer scale only; their authored CSS pixel
+positions stay intact. Selection, inspector changes, text edits, and timeline
+scrubbing use one shared state and playhead across all boards, and Save syncs
+all size files by default.
+
 ## Layout of the code
 
 | File | Owns |

@@ -1,3 +1,6 @@
 .shots
 node_modules
-dist
+dist/*
+!dist/index.html
+!dist/open-banner-manifest.json
+ads/

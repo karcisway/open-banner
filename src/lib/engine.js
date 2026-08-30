@@ -82,6 +82,11 @@ const ICONS = (() => {
 const frame = $('frame')
 const stage = $('stage')
 const hitLayer = $('hit-layer')
+const boardRow = $('board-row')
+const stageCol = $('stage-col')
+const mainSurface = { frame, stage, hitLayer, scale: 1, size: { w: 300, h: 250 }, kind: 'main' }
+let editSurface = mainSurface
+const previewSurfaces = new Map()
 const adPathInput = $('ad-path')
 const bpBadge = $('bp-badge')
 const selEmpty = $('sel-empty')
@@ -148,6 +153,22 @@ const hidden = new Set() // hidden while editing; never saved
 let visibleBoards = new Set(previousSession?.visibleBoards || []) // sizeKey()s currently shown as artboards, Photoshop-style
 let clickCycle = { x: -1, y: -1, stack: [], i: -1 } // repeat-click-in-place picks the next layer down, Blender-style
 
+function editDoc() {
+  return editSurface?.frame?.contentDocument || frame.contentDocument
+}
+
+function editStage() {
+  return editSurface?.stage || stage
+}
+
+function editHitLayer() {
+  return editSurface?.hitLayer || hitLayer
+}
+
+function allSurfaces() {
+  return [mainSurface, ...previewSurfaces.values()]
+}
+
 // --- geometry / breakpoints -------------------------------------------------
 
 function breakpointKeyFor(w, h) {
@@ -165,12 +186,14 @@ function sizeKey(w, h) {
 }
 
 function currentBp() {
-  const { w, h } = currentDims()
+  const { w, h } = editSurface?.size || currentDims()
   return breakpointKeyFor(w, h)
 }
 
 function setDims(w, h) {
   canvas = { w, h }
+  editSurface = mainSurface
+  mainSurface.size = { w, h }
   for (const el of [stage, frame, hitLayer]) {
     el.style.width = w + 'px'
     el.style.height = h + 'px'
@@ -186,6 +209,7 @@ function setDims(w, h) {
     renderTimeline()
   })
   scheduleRefreshPreviews()
+  requestAnimationFrame(fitBoardLayout)
 }
 
 // --- multi-preview: every project size, rendered live off the same state ---
@@ -202,13 +226,15 @@ function scheduleRefreshPreviews() {
   mpTimer = setTimeout(refreshPreviews, 250)
 }
 
-/** Every toggled-on size renders full pixel size, side by side with the
- *  active editable canvas — real editors don't shrink, so neither do these;
- *  #stage-wrap scrolls horizontally once the row is wider than the screen. */
+/** Every toggled-on size is a live editing surface. The iframe keeps its
+ * authored pixel dimensions; fitBoardLayout() scales only the outer board so
+ * the design coordinates and responsive CSS never get rewritten. */
 function refreshPreviews() {
   stageLabel.textContent = `${canvas.w}×${canvas.h} — editing`
+  if (selectedEl && editSurface.kind === 'preview') clearSelection()
   const doc = frame.contentDocument
-  if (!doc || !doc.documentElement) { mpList.innerHTML = ''; return }
+  previewSurfaces.clear()
+  if (!doc || !doc.documentElement) { mpList.innerHTML = ''; fitBoardLayout(); return }
   // srcdoc iframes have no URL of their own, so relative assets/css/video
   // resolve against about:blank and 404 — give each a <base> back to the
   // ad's own folder so they load exactly like the main canvas does.
@@ -222,22 +248,80 @@ function refreshPreviews() {
     item.className = 'mp-item'
     const fr = document.createElement('div')
     fr.className = 'mp-frame'
-    fr.style.width = size.w + 'px'
-    fr.style.height = size.h + 'px'
+    const boardHtml = html
+      .replace(/(<meta[^>]*name=["']ad\.size["'][^>]*content=["'])[^"']*(["'])/i, `$1width=${size.w},height=${size.h}$2`)
+      .replace(/(html\s*,\s*body\s*\{[^}]*?width:\s*)\d+px([^}]*?height:\s*)\d+px/i, `$1${size.w}px$2${size.h}px`)
     const ifr = document.createElement('iframe')
     ifr.scrolling = 'no'
     ifr.style.width = size.w + 'px'
     ifr.style.height = size.h + 'px'
-    ifr.srcdoc = html
+    ifr.srcdoc = boardHtml
+    const mpHit = document.createElement('div')
+    mpHit.className = 'mp-hit-layer'
+    const surface = { frame: ifr, stage: fr, hitLayer: mpHit, scale: 1, size: { ...size }, kind: 'preview', item }
+    previewSurfaces.set(sizeKey(size.w, size.h), surface)
     fr.appendChild(ifr)
+    fr.appendChild(mpHit)
     const label = document.createElement('div')
     label.className = 'mp-label'
     label.textContent = `${size.w}×${size.h}`
+    label.title = 'Live editable board — select a layer here; the timeline stays shared'
     item.appendChild(fr)
     item.appendChild(label)
-    item.addEventListener('click', () => setDims(size.w, size.h))
+    wireSurface(surface)
+    ifr.addEventListener('load', () => {
+      applyContentOverrides(ifr.contentDocument)
+      applyLiveCssToDocument(ifr.contentDocument)
+      syncSurfaceAnimations(surface)
+      fitBoardLayout()
+    })
     mpList.appendChild(item)
   }
+  fitBoardLayout()
+}
+
+function fitBoardLayout() {
+  const wrap = $('stage-wrap')
+  if (!wrap || !boardRow) return
+  const boards = [{ surface: mainSurface, host: stageCol, size: { ...canvas }, label: stageLabel }, ...[...previewSurfaces.values()].map((surface) => ({ surface, host: surface.item, size: surface.size }))]
+  if (!boards.length) return
+  // Keep these in lockstep with #board-row's authored gap and padding. The
+  // boards are scaled to the space the grid actually gives them, so a stale
+  // estimate here can create a last-column scrollbar at narrow widths.
+  const gap = 24
+  const padding = 44
+  const minCell = 180
+  const availableW = Math.max(minCell, wrap.clientWidth - padding)
+  const cols = Math.max(1, Math.min(boards.length, Math.floor((availableW + gap) / (minCell + gap))))
+  const cellW = Math.max(minCell, (availableW - gap * (cols - 1)) / cols)
+  const rows = Math.ceil(boards.length / cols)
+  const availableH = Math.max(190, wrap.clientHeight - padding)
+  const rowH = Math.max(150, (availableH - gap * (rows - 1)) / rows)
+  boardRow.style.gridAutoRows = `${Math.floor(rowH)}px`
+
+  for (const board of boards) {
+    const scale = Math.min(1, cellW / board.size.w, rowH / Math.max(1, board.size.h + 24))
+    board.surface.scale = Math.max(.18, scale)
+    const visualW = board.size.w * board.surface.scale
+    const visualH = board.size.h * board.surface.scale
+    if (board.surface === mainSurface) {
+      stage.style.transformOrigin = 'top left'
+      stage.style.transform = `scale(${board.surface.scale})`
+      stageCol.style.width = `${visualW}px`
+      stageCol.style.height = `${visualH + 26}px`
+      stageLabel.style.top = `${visualH + 7}px`
+      stageLabel.style.width = `${visualW}px`
+    } else {
+      const fr = board.surface.stage
+      const ifr = board.surface.frame
+      fr.style.width = `${visualW}px`
+      fr.style.height = `${visualH}px`
+      ifr.style.width = `${board.size.w}px`
+      ifr.style.height = `${board.size.h}px`
+      ifr.style.transform = `scale(${board.surface.scale})`
+    }
+  }
+  if (selectedEl) requestAnimationFrame(syncSelectionOutline)
 }
 
 // --- the resolutions this project ships ------------------------------------
@@ -292,6 +376,7 @@ function openSize(size) {
   const file = filesBySize.get(sizeKey(size.w, size.h))
   if (file && file !== adPathInput.value.trim()) {
     pendingDims = { ...size }
+    pendingState = JSON.parse(JSON.stringify(state))
     adPathInput.value = file
     load(file)
     return
@@ -355,11 +440,13 @@ async function createSizeFile(size) {
 }
 
 let pendingDims = null
+let pendingState = null
 
 // --- element identity -------------------------------------------------------
 
 function sceneOf(doc) {
-  return (doc || frame.contentDocument)?.querySelector('.scene') || (doc || frame.contentDocument)?.body
+  const source = doc || editDoc()
+  return source?.querySelector('.scene') || source?.body
 }
 
 /**
@@ -368,7 +455,7 @@ function sceneOf(doc) {
  * is why selection is path-based rather than class-based.
  */
 function selectorFor(el) {
-  const doc = frame.contentDocument
+  const doc = el?.ownerDocument || editDoc()
   const scene = sceneOf(doc)
   const parts = []
   let node = el
@@ -447,7 +534,7 @@ function typeIconFor(el) {
 
 /** The layer a click means: the scene-level group, unless Alt asks to drill in. */
 function layerFor(el, deep) {
-  const doc = frame.contentDocument
+  const doc = el?.ownerDocument || editDoc()
   const scene = sceneOf(doc)
   if (deep) return el
   // a split piece behaves like a group member: the first click takes the whole
@@ -533,31 +620,52 @@ function hiddenCss() {
   return [...hidden].map((sel) => `${sel} { visibility: hidden !important; }\n`).join('')
 }
 
+function applyLiveCssToDocument(doc) {
+  if (!doc) return
+  ensureLiveStyleTag(doc).textContent = buildCssBlock(state) + hiddenCss()
+}
+
+function syncSurfaceAnimations(surface) {
+  const doc = surface?.frame?.contentDocument
+  if (!doc?.getAnimations) return
+  for (const anim of doc.getAnimations()) {
+    try { anim.currentTime = cursor; if (playing) anim.play(); else anim.pause() } catch {}
+  }
+}
+
+function syncMarkupToSurfaces(sourceDoc = editDoc()) {
+  const sourceScene = sceneOf(sourceDoc)
+  if (!sourceScene) return
+  for (const surface of allSurfaces()) {
+    const doc = surface.frame.contentDocument
+    const scene = sceneOf(doc)
+    if (scene && scene !== sourceScene && scene.innerHTML !== sourceScene.innerHTML) scene.innerHTML = sourceScene.innerHTML
+  }
+}
+
 /** Just the iframe's live stylesheet + the CSS textarea — cheap, and safe to
  *  call on every pointermove of a drag since it never touches #tl-tracks. */
 function updateLiveCss() {
-  const doc = frame.contentDocument
   const css = buildCssBlock(state)
-  if (doc) ensureLiveStyleTag(doc).textContent = css + hiddenCss()
+  for (const surface of allSurfaces()) {
+    applyContentOverrides(surface.frame.contentDocument)
+    applyLiveCssToDocument(surface.frame.contentDocument)
+  }
   exportOut.value = css || '/* no overrides yet — move a layer or give it an animation */'
 }
 
 function rebuildLive() {
+  syncMarkupToSurfaces()
   updateLiveCss()
   renderLayers()
   renderTimeline()
-  // rewriting the stylesheet restarts every animation from zero in real time;
-  // put them back where the playhead says they should be
+  // Rewriting the stylesheet restarts every animation from zero in real time;
+  // put every board back where the shared playhead says it should be.
   syncTransport()
 }
 
 function syncTransport() {
-  for (const anim of frameAnimations()) {
-    try {
-      anim.currentTime = playing ? cursor : cursor
-      if (playing) anim.play(); else anim.pause()
-    } catch {}
-  }
+  for (const surface of allSurfaces()) syncSurfaceAnimations(surface)
 }
 
 function entryFor(selector, create = false, bp = currentBp()) {
@@ -575,7 +683,7 @@ function entryFor(selector, create = false, bp = currentBp()) {
  * (the unit every override is written in).
  */
 function boxFor(el) {
-  const doc = frame.contentDocument
+  const doc = el?.ownerDocument || editDoc()
   const scene = sceneOf(doc)
   const sceneRect = scene.getBoundingClientRect()
   let x = 0
@@ -588,18 +696,39 @@ function boxFor(el) {
   const h = el.offsetHeight || el.getBoundingClientRect().height
   // sceneRect is in the iframe's viewport, stage/frame rects in this document's;
   // the iframe fills the stage, so one offset converts between them.
-  const stageRect = stage.getBoundingClientRect()
-  const frameRect = frame.getBoundingClientRect()
+  const hostStage = editStage()
+  const hostFrame = editSurface?.frame || frame
+  const stageRect = hostStage.getBoundingClientRect()
+  const frameRect = hostFrame.getBoundingClientRect()
+  const frameScale = hostFrame.offsetWidth ? frameRect.width / hostFrame.offsetWidth : (editSurface?.scale || 1)
+  const visualScale = Number.isFinite(frameScale) && frameScale > 0 ? frameScale : 1
+  const parentScale = editSurface === mainSurface
+    ? (hostStage.offsetWidth ? stageRect.width / hostStage.offsetWidth : visualScale)
+    : 1
+  const scale = Math.max(.0001, visualScale / parentScale)
+  const sceneLeft = (frameRect.left - stageRect.left) / parentScale + sceneRect.left * scale
+  const sceneTop = (frameRect.top - stageRect.top) / parentScale + sceneRect.top * scale
+  const leftPx = sceneLeft + x * scale
+  const topPx = sceneTop + y * scale
+  const widthPx = w * scale
+  const heightPx = h * scale
   return {
-    leftPx: (frameRect.left - stageRect.left) + sceneRect.left + x,
-    topPx: (frameRect.top - stageRect.top) + sceneRect.top + y,
-    widthPx: w,
-    heightPx: h,
+    leftPx,
+    topPx,
+    widthPx,
+    heightPx,
+    visualLeftPx: (frameRect.left - stageRect.left) + (sceneRect.left + x) * visualScale,
+    visualTopPx: (frameRect.top - stageRect.top) + (sceneRect.top + y) * visualScale,
+    visualWidthPx: w * visualScale,
+    visualHeightPx: h * visualScale,
     leftPct: (x / sceneRect.width) * 100,
     topPct: (y / sceneRect.height) * 100,
     widthPct: (w / sceneRect.width) * 100,
     heightPct: (h / sceneRect.height) * 100,
     sceneRect,
+    scale,
+    pointerScale: parentScale * scale,
+    parentScale,
   }
 }
 
@@ -632,6 +761,7 @@ function placeBox(box, b, className, label, rotate = 0) {
 
 function syncSelectionOutline() {
   if (!selectedEl || !selectedEl.isConnected || !selBox) return
+  if (selBox.parentElement !== editStage()) editStage().appendChild(selBox)
   const b = boxFor(selectedEl)
   const rot = rotationOf(selectedEl)
   selBox.style.left = b.leftPx + 'px'
@@ -656,16 +786,30 @@ function startTransform(e, handle) {
   const b = boxFor(el)
   const scene = b.sceneRect
   const rot = (entry.rotate || 0) * Math.PI / 180
-  // centre in stage pixels — every calculation below works around it
-  const cx = b.leftPx + b.widthPx / 2
-  const cy = b.topPx + b.heightPx / 2
-  const stageRect = stage.getBoundingClientRect()
+  // Work in authored iframe pixels even when the board is visually fitted.
+  // Pointer deltas are converted back through the board scale, so fitting the
+  // workspace never changes the position written into the creative.
+  const stageRect = editStage().getBoundingClientRect()
+  const frameRect = editSurface.frame.getBoundingClientRect()
+  const scale = b.scale || 1
+  const pointerScale = b.pointerScale || scale
+  const parentScale = b.parentScale || 1
+  const sceneLeft = (frameRect.left - stageRect.left) / parentScale + b.sceneRect.left * scale
+  const sceneTop = (frameRect.top - stageRect.top) / parentScale + b.sceneRect.top * scale
+  const x0 = (b.leftPx - sceneLeft) / scale
+  const y0 = (b.topPx - sceneTop) / scale
+  const w0 = b.widthPx / scale
+  const h0 = b.heightPx / scale
+  const cx = x0 + w0 / 2
+  const cy = y0 + h0 / 2
+  const visualCx = b.visualLeftPx + b.visualWidthPx / 2
+  const visualCy = b.visualTopPx + b.visualHeightPx / 2
 
   if (handle === 'rot') {
-    const start = Math.atan2(e.clientY - (stageRect.top + cy), e.clientX - (stageRect.left + cx))
+    const start = Math.atan2(e.clientY - (stageRect.top + visualCy), e.clientX - (stageRect.left + visualCx))
     const rot0 = entry.rotate || 0
     const move = (ev) => {
-      const now = Math.atan2(ev.clientY - (stageRect.top + cy), ev.clientX - (stageRect.left + cx))
+      const now = Math.atan2(ev.clientY - (stageRect.top + visualCy), ev.clientX - (stageRect.left + visualCx))
       let deg = rot0 + (now - start) * 180 / Math.PI
       if (ev.shiftKey) deg = Math.round(deg / 15) * 15
       entry.rotate = Math.round(deg * 10) / 10
@@ -678,8 +822,6 @@ function startTransform(e, handle) {
   }
 
   const [, sx, sy] = HANDLES.find(([name]) => name === handle)
-  const w0 = b.widthPx
-  const h0 = b.heightPx
   const cos = Math.cos(rot)
   const sin = Math.sin(rot)
   // text and rounded shapes (buttons, badges) scale their font-size / corner
@@ -698,8 +840,8 @@ function startTransform(e, handle) {
   const ratio = h0 ? w0 / h0 : 1
 
   const move = (ev) => {
-    const dx = ev.clientX - startX
-    const dy = ev.clientY - startY
+    const dx = (ev.clientX - startX) / pointerScale
+    const dy = (ev.clientY - startY) / pointerScale
     // express the drag in the element's own rotated frame
     const lx = dx * cos + dy * sin
     const ly = -dx * sin + dy * cos
@@ -712,11 +854,11 @@ function startTransform(e, handle) {
     const newCy = anchor.y - ((-sx * w / 2) * sin + (-sy * h / 2) * cos)
     entry.width = (w / scene.width) * 100
     entry.height = (h / scene.height) * 100
-    entry.left = ((newCx - w / 2 - (frame.getBoundingClientRect().left - stageRect.left) - scene.left) / scene.width) * 100
-    entry.top = ((newCy - h / 2 - (frame.getBoundingClientRect().top - stageRect.top) - scene.top) / scene.height) * 100
-    const scale = Math.sqrt((w * h) / (w0 * h0))
-    if (fontSize0) entry.fontSize = fontSize0 * scale
-    if (radius0) entry.radius = radius0 * scale
+    entry.left = ((newCx - w / 2) / scene.width) * 100
+    entry.top = ((newCy - h / 2) / scene.height) * 100
+    const sizeScale = Math.sqrt((w * h) / (w0 * h0))
+    if (fontSize0) entry.fontSize = fontSize0 * sizeScale
+    if (radius0) entry.radius = radius0 * sizeScale
     $('p-left').value = round(entry.left)
     $('p-top').value = round(entry.top)
     $('p-width').value = round(entry.width)
@@ -755,16 +897,23 @@ function clearHover() {
 function clearSelection() {
   selectedEl = null
   selectedSelector = null
+  document.querySelectorAll('.mp-item.selected').forEach((item) => item.classList.remove('selected'))
   if (selBox) { selBox.remove(); selBox = null }
   selPanel.style.display = 'none'
   selEmpty.style.display = 'block'
 }
 
-function elementAt(e) {
-  const doc = frame.contentDocument
+function pointInSurface(e, surface = editSurface) {
+  const rect = surface.hitLayer.getBoundingClientRect()
+  const scale = surface.scale || 1
+  return { x: (e.clientX - rect.left) / scale, y: (e.clientY - rect.top) / scale }
+}
+
+function elementAt(e, surface = editSurface) {
+  const doc = surface.frame.contentDocument
   if (!doc) return null
-  const rect = hitLayer.getBoundingClientRect()
-  return doc.elementFromPoint(e.clientX - rect.left, e.clientY - rect.top)
+  const point = pointInSurface(e, surface)
+  return doc.elementFromPoint(point.x, point.y)
 }
 
 /** Every selectable layer stacked under the click point, front to back —
@@ -772,11 +921,11 @@ function elementAt(e) {
  *  element at the pixel in paint order, layerFor collapses each down to its
  *  selectable layer (or its child, with Alt), and consecutive duplicates
  *  collapse to one entry since a group's children all resolve to the group. */
-function layersAtPoint(e, deep) {
-  const doc = frame.contentDocument
+function layersAtPoint(e, deep, surface = editSurface) {
+  const doc = surface.frame.contentDocument
   if (!doc) return []
-  const rect = hitLayer.getBoundingClientRect()
-  const raw = doc.elementsFromPoint(e.clientX - rect.left, e.clientY - rect.top)
+  const point = pointInSurface(e, surface)
+  const raw = doc.elementsFromPoint(point.x, point.y)
   const out = []
   for (const hit of raw) {
     const el = layerFor(hit, deep)
@@ -786,28 +935,53 @@ function layersAtPoint(e, deep) {
   return out
 }
 
-on(hitLayer, 'mousemove', (e) => {
-  const doc = frame.contentDocument
-  if (!doc || dragging) return
-  const el = layerFor(elementAt(e), e.altKey)
-  if (!isEditable(el, doc) || el === selectedEl) { clearHover(); return }
-  if (!hoverBox) { hoverBox = document.createElement('div'); stage.appendChild(hoverBox) }
-  placeBox(hoverBox, boxFor(el), 'hover-outline', undefined, rotationOf(el))
-})
-on(hitLayer, 'mouseleave', clearHover)
+function wireSurface(surface) {
+  const hit = surface.hitLayer
+  on(hit, 'mousemove', (e) => {
+    editSurface = surface
+    const doc = surface.frame.contentDocument
+    if (!doc || dragging) return
+    const el = layerFor(elementAt(e, surface), e.altKey)
+    if (!isEditable(el, doc) || el === selectedEl) { clearHover(); return }
+    if (!hoverBox) { hoverBox = document.createElement('div'); editStage().appendChild(hoverBox) }
+    if (hoverBox.parentElement !== editStage()) editStage().appendChild(hoverBox)
+    placeBox(hoverBox, boxFor(el), 'hover-outline', undefined, rotationOf(el))
+  })
+  on(hit, 'mouseleave', clearHover)
+  on(hit, 'dblclick', (e) => {
+    editSurface = surface
+    const doc = surface.frame.contentDocument
+    const el = layerFor(elementAt(e, surface), true)
+    if (!doc || !isEditable(el, doc) || !isTextEditable(el)) return
+    startTextEdit(el)
+    e.preventDefault()
+  })
+  on(hit, 'mousedown', (e) => {
+    if (editingText) return
+    editSurface = surface
+    const doc = surface.frame.contentDocument
+    if (!doc) return
+    const stack = layersAtPoint(e, e.altKey, surface)
+    if (!stack.length) return
+    // same pixel as last click, same stack under it (nothing moved/changed
+    // since) — advance to the next layer down instead of re-picking the top
+    const samePoint = surface === clickCycle.surface && Math.abs(e.clientX - clickCycle.x) <= 3 && Math.abs(e.clientY - clickCycle.y) <= 3
+    const sameStack = samePoint && stack.length === clickCycle.stack.length && stack.every((el, i) => el === clickCycle.stack[i])
+    const i = sameStack ? (clickCycle.i + 1) % stack.length : 0
+    clickCycle = { x: e.clientX, y: e.clientY, stack, i, surface }
+    const el = stack[i]
+    selectElement(el, surface)
+    beginDrag(e, el)
+  })
+  wireAssetDrop(surface)
+}
 
-on(hitLayer, 'dblclick', (e) => {
-  const doc = frame.contentDocument
-  const el = layerFor(elementAt(e), true)
-  if (!doc || !isEditable(el, doc) || !isTextEditable(el)) return
-  startTextEdit(el)
-  e.preventDefault()
-})
+wireSurface(mainSurface)
 
 function startTextEdit(el) {
   selectElement(el)
   editingText = true
-  hitLayer.style.pointerEvents = 'none'
+  editHitLayer().style.pointerEvents = 'none'
   el.setAttribute('contenteditable', 'true')
   el.focus()
   const range = el.ownerDocument.createRange()
@@ -819,32 +993,16 @@ function startTextEdit(el) {
   el.ownerDocument.addEventListener('click', blockNav, true)
   const commit = () => {
     el.removeAttribute('contenteditable')
-    hitLayer.style.pointerEvents = ''
+    editHitLayer().style.pointerEvents = ''
     editingText = false
     state.text[selectorFor(el)] = el.innerHTML
     el.removeEventListener('blur', commit)
     el.ownerDocument.removeEventListener('click', blockNav, true)
+    rebuildLive()
     syncSelectionOutline()
   }
   el.addEventListener('blur', commit)
 }
-
-on(hitLayer, 'mousedown', (e) => {
-  if (editingText) return
-  const doc = frame.contentDocument
-  if (!doc) return
-  const stack = layersAtPoint(e, e.altKey)
-  if (!stack.length) return
-  // same pixel as last click, same stack under it (nothing moved/changed
-  // since) — advance to the next layer down instead of re-picking the top
-  const samePoint = Math.abs(e.clientX - clickCycle.x) <= 3 && Math.abs(e.clientY - clickCycle.y) <= 3
-  const sameStack = samePoint && stack.length === clickCycle.stack.length && stack.every((el, i) => el === clickCycle.stack[i])
-  const i = sameStack ? (clickCycle.i + 1) % stack.length : 0
-  clickCycle = { x: e.clientX, y: e.clientY, stack, i }
-  const el = stack[i]
-  selectElement(el)
-  beginDrag(e, el)
-})
 
 function beginDrag(e, el) {
   const box = boxFor(el)
@@ -863,6 +1021,7 @@ function beginDrag(e, el) {
     startTopPct: entry.top ?? box.topPct,
     sceneWidth: box.sceneRect.width,
     sceneHeight: box.sceneRect.height,
+    scale: box.pointerScale || box.scale || 1,
     bp: currentBp(),
     selector: selectedSelector,
   }
@@ -871,8 +1030,8 @@ function beginDrag(e, el) {
 
 on(window, 'mousemove', (e) => {
   if (!dragging) return
-  const dxPct = ((e.clientX - dragging.startClientX) / dragging.sceneWidth) * 100
-  const dyPct = ((e.clientY - dragging.startClientY) / dragging.sceneHeight) * 100
+  const dxPct = ((e.clientX - dragging.startClientX) / dragging.scale / dragging.sceneWidth) * 100
+  const dyPct = ((e.clientY - dragging.startClientY) / dragging.scale / dragging.sceneHeight) * 100
   const entry = entryFor(dragging.selector, true, dragging.bp)
   entry.left = dragging.startLeftPct + dxPct
   entry.top = dragging.startTopPct + dyPct
@@ -886,12 +1045,16 @@ on(window, 'mouseup', () => { dragging = null })
 /** Layers picked with ctrl/⌘/shift, for Group. Always contains selectedEl. */
 let multi = new Set()
 
-function selectElement(el) {
+function selectElement(el, surface = editSurface) {
+  editSurface = surface
+  document.querySelectorAll('.mp-item.selected').forEach((item) => item.classList.remove('selected'))
+  editSurface.item?.classList.add('selected')
   selectedEl = el
   selectedSelector = selectorFor(el)
   if (!multi.has(el)) multi = new Set([el])
   clearHover()
-  if (!selBox) { selBox = document.createElement('div'); stage.appendChild(selBox) }
+  if (!selBox) selBox = document.createElement('div')
+  editStage().appendChild(selBox)
   placeBox(selBox, boxFor(el), 'sel-outline', labelFor(el), rotationOf(el))
   selEmpty.style.display = 'none'
   selPanel.style.display = 'block'
@@ -902,7 +1065,7 @@ function selectElement(el) {
   const groupable = [...multi].filter((m) => m.parentElement === scene && !isPart(m))
   $('group-btn').style.display = groupable.length > 1 ? 'inline-block' : 'none'
   $('group-btn').textContent = `Group ${groupable.length}`
-  const kids = [...el.children].filter((c) => isEditable(c, frame.contentDocument))
+  const kids = [...el.children].filter((c) => isEditable(c, editDoc()))
   $('ungroup-btn').style.display = el.parentElement === scene && kids.length ? 'inline-block' : 'none'
   renderChildren(el)
   loadFieldsForSelection()
@@ -923,7 +1086,7 @@ on($('sel-parent'), 'click', () => {
 
 function renderChildren(el) {
   const host = $('sel-children')
-  const kids = [...el.children].filter((c) => isEditable(c, frame.contentDocument))
+  const kids = [...el.children].filter((c) => isEditable(c, editDoc()))
   host.innerHTML = ''
   if (!kids.length) { host.style.display = 'none'; return }
   host.style.display = 'flex'
@@ -1046,7 +1209,7 @@ function staggerTargets() {
   if (!selectedEl) return []
   const parts = partsOf(selectedEl)
   if (parts.length) return parts
-  return [...selectedEl.children].filter((c) => isEditable(c, frame.contentDocument))
+  return [...selectedEl.children].filter((c) => isEditable(c, editDoc()))
 }
 
 function staggerOpts() {
@@ -1165,7 +1328,7 @@ on($('layers-stage-btn'), 'click', autoStage)
 let addedCount = 0
 
 function addElement(kind, at) {
-  const doc = frame.contentDocument
+  const doc = editDoc()
   const scene = sceneOf(doc)
   if (!scene) return
   addedCount++
@@ -1452,7 +1615,7 @@ on($('img-src'), 'change', (e) => {
 const layersList = $('layers-list')
 
 function sceneLayerElements() {
-  const doc = frame.contentDocument
+  const doc = editDoc()
   const scene = doc && doc.querySelector('.scene')
   if (!scene) return []
   return Array.from(scene.children).filter((el) => isEditable(el, doc))
@@ -1987,7 +2150,7 @@ function addAnimSlot(el, sel, slot) {
 /** Every element the editor can address, deepest last. */
 function allEditableEls() {
   const scene = sceneOf()
-  return scene ? [...scene.querySelectorAll('*')].filter((el) => isEditable(el, frame.contentDocument)) : []
+  return scene ? [...scene.querySelectorAll('*')].filter((el) => isEditable(el, editDoc())) : []
 }
 
 /**
@@ -2035,7 +2198,7 @@ function groupSelection() {
   if (members.length < 2) return
   members.sort((a, b) => [...scene.children].indexOf(a) - [...scene.children].indexOf(b))
   const before = snapshotNames()
-  const doc = frame.contentDocument
+  const doc = editDoc()
   const group = doc.createElement('div')
   group.className = GROUP_CLASS
   group.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%'
@@ -2056,7 +2219,7 @@ function ungroupSelection() {
   const el = selectedEl
   const scene = sceneOf()
   if (!el || el.parentElement !== scene) return
-  const kids = [...el.children].filter((c) => isEditable(c, frame.contentDocument))
+  const kids = [...el.children].filter((c) => isEditable(c, editDoc()))
   if (!kids.length) return
   const before = snapshotNames()
   const groupSel = selectorFor(el)
@@ -2194,7 +2357,7 @@ function loadAnimFields() {
 }
 
 function frameAnimations() {
-  const doc = frame.contentDocument
+  const doc = editDoc()
   if (!doc || !doc.getAnimations) return []
   return doc.getAnimations()
 }
@@ -2221,8 +2384,12 @@ function positionPlayhead() {
 
 function seek(ms) {
   cursor = Math.max(0, Math.min(previewLength(), ms))
-  for (const anim of frameAnimations()) {
-    try { anim.pause(); anim.currentTime = cursor } catch {}
+  for (const surface of allSurfaces()) {
+    const doc = surface.frame.contentDocument
+    if (!doc?.getAnimations) continue
+    for (const anim of doc.getAnimations()) {
+      try { anim.pause(); anim.currentTime = cursor } catch {}
+    }
   }
   positionPlayhead()
   requestAnimationFrame(syncSelectionOutline)
@@ -2287,8 +2454,12 @@ function play() {
   // the transform box's handles are for editing a still frame — during
   // playback they just sit on top of the animation, occluding it
   if (selBox) selBox.style.display = 'none'
-  for (const anim of frameAnimations()) {
-    try { anim.currentTime = playFrom; anim.play() } catch {}
+  for (const surface of allSurfaces()) {
+    const doc = surface.frame.contentDocument
+    if (!doc?.getAnimations) continue
+    for (const anim of doc.getAnimations()) {
+      try { anim.currentTime = playFrom; anim.play() } catch {}
+    }
   }
   requestAnimationFrame(tick)
 }
@@ -2297,7 +2468,11 @@ function pause() {
   playing = false
   $('tl-play').innerHTML = ICONS.play
   if (selBox) selBox.style.display = ''
-  for (const anim of frameAnimations()) { try { anim.pause() } catch {} }
+  for (const surface of allSurfaces()) {
+    const doc = surface.frame.contentDocument
+    if (!doc?.getAnimations) continue
+    for (const anim of doc.getAnimations()) { try { anim.pause() } catch {} }
+  }
   syncSelectionOutline()
 }
 
@@ -2379,6 +2554,7 @@ on(tracks, 'scroll', () => {
 on($('tl-zoom-in'), 'click', () => setZoom(zoom * 1.5))
 on($('tl-zoom-out'), 'click', () => setZoom(zoom / 1.5))
 on($('tl-zoom-fit'), 'click', () => setZoom(1))
+on(window, 'resize', fitBoardLayout)
 // ctrl/cmd + wheel over the tracks zooms, like every other timeline
 on(tracks, 'wheel', (e) => {
   if (!e.ctrlKey && !e.metaKey) return
@@ -2455,7 +2631,7 @@ function applyAnimCard(slot, preset) {
 let previewKfTag = null
 function playCardPreview(slot, preset, fallbackDuration) {
   if (!selectedEl) return
-  const doc = frame.contentDocument
+  const doc = editDoc()
   if (!doc) return
   const body = keyframeBody(preset, defaultsFor(preset))
   if (!body) return
@@ -2736,13 +2912,14 @@ function applyAsset(asset) {
 
 /** Where a drop landed, in percent of the scene. */
 function dropPoint(e) {
-  const doc = frame.contentDocument
+  const doc = editDoc()
   const scene = sceneOf(doc)
   if (!scene) return null
-  const hitRect = hitLayer.getBoundingClientRect()
+  const hitRect = editHitLayer().getBoundingClientRect()
   const sceneRect = scene.getBoundingClientRect() // iframe coordinates
-  const x = e.clientX - hitRect.left - sceneRect.left
-  const y = e.clientY - hitRect.top - sceneRect.top
+  const scale = editSurface.scale || 1
+  const x = (e.clientX - hitRect.left) / scale - sceneRect.left
+  const y = (e.clientY - hitRect.top) / scale - sceneRect.top
   return { xPct: (x / sceneRect.width) * 100, yPct: (y / sceneRect.height) * 100 }
 }
 
@@ -2791,44 +2968,47 @@ async function uploadFile(file) {
 
 const hasAsset = (e) => [...(e.dataTransfer?.types || [])].some((t) => t === 'application/x-ob-asset' || t === 'Files')
 
-for (const type of ['dragenter', 'dragover']) {
-  on(hitLayer, type, (e) => {
+function wireAssetDrop(surface) {
+  const hit = surface.hitLayer
+  for (const type of ['dragenter', 'dragover']) {
+    on(hit, type, (e) => {
+      if (!hasAsset(e)) return
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'copy'
+      hit.classList.add('drop')
+    })
+  }
+  on(hit, 'dragleave', (e) => {
+    if (e.target === hit) hit.classList.remove('drop')
+  })
+  on(hit, 'drop', async (e) => {
     if (!hasAsset(e)) return
     e.preventDefault()
-    e.dataTransfer.dropEffect = 'copy'
-    hitLayer.classList.add('drop')
+    editSurface = surface
+    hit.classList.remove('drop')
+    const raw = e.dataTransfer.getData('application/x-ob-asset')
+    if (raw) {
+      const asset = JSON.parse(raw)
+      placeAsset(relativeTo(adDir(), asset.url), e)
+      return
+    }
+    // a file dragged in from the desktop: land it in the ad's assets/ first
+    const files = [...(e.dataTransfer.files || [])].filter((f) => /^(image|video)\//.test(f.type))
+    if (!files.length) return
+    const point = { clientX: e.clientX, clientY: e.clientY, altKey: false }
+    saveStatus.textContent = `Uploading ${files.length} file${files.length === 1 ? '' : 's'}…`
+    saveStatus.className = ''
+    let first = null
+    for (const file of files) {
+      const json = await uploadFile(file)
+      if (!json.ok) { saveStatus.textContent = 'Upload failed: ' + json.error; saveStatus.className = 'bad'; return }
+      first = first || relativeTo(adDir(), json.path)
+    }
+    refreshAssets()
+    refreshBudget()
+    if (first) placeAsset(first, point)
   })
 }
-on(hitLayer, 'dragleave', (e) => {
-  if (e.target === hitLayer) hitLayer.classList.remove('drop')
-})
-
-on(hitLayer, 'drop', async (e) => {
-  if (!hasAsset(e)) return
-  e.preventDefault()
-  hitLayer.classList.remove('drop')
-  const raw = e.dataTransfer.getData('application/x-ob-asset')
-  if (raw) {
-    const asset = JSON.parse(raw)
-    placeAsset(relativeTo(adDir(), asset.url), e)
-    return
-  }
-  // a file dragged in from the desktop: land it in the ad's assets/ first
-  const files = [...(e.dataTransfer.files || [])].filter((f) => /^(image|video)\//.test(f.type))
-  if (!files.length) return
-  const point = { clientX: e.clientX, clientY: e.clientY, altKey: false }
-  saveStatus.textContent = `Uploading ${files.length} file${files.length === 1 ? '' : 's'}…`
-  saveStatus.className = ''
-  let first = null
-  for (const file of files) {
-    const json = await uploadFile(file)
-    if (!json.ok) { saveStatus.textContent = 'Upload failed: ' + json.error; saveStatus.className = 'bad'; return }
-    first = first || relativeTo(adDir(), json.path)
-  }
-  refreshAssets()
-  refreshBudget()
-  if (first) placeAsset(first, point)
-})
 
 // dropping files straight onto the rail — no need to land them on the canvas
 // first; useful for text/data files that have no layer to replace anyway
@@ -3066,10 +3246,14 @@ function neutralizeReducedMotion(doc) {
 }
 
 on(frame, 'load', async () => {
-  const doc = frame.contentDocument
+  const doc = editDoc()
   neutralizeReducedMotion(doc)
   if (restoreHmrState) restoreHmrState = false
-  else state = readStateFromHtml(doc.documentElement.outerHTML) || emptyState()
+  else {
+    const incoming = readStateFromHtml(doc.documentElement.outerHTML) || emptyState()
+    state = pendingState || incoming
+    pendingState = null
+  }
   hidden.clear()
   addedCount = 0
   lastGeneratedRelSrc = null
@@ -3103,20 +3287,22 @@ on(frame, 'load', async () => {
   mo.observe(doc.body, { attributes: true, childList: true, subtree: true, characterData: true })
   doc.__mpObserver = mo
   previewObserver = mo
-  if (!visibleBoards.size) visibleBoards.add(sizeKey(canvas.w, canvas.h))
+  if (!visibleBoards.size) {
+    for (const size of projectSizes()) visibleBoards.add(sizeKey(size.w, size.h))
+    renderSizes()
+  }
   scheduleRefreshPreviews()
 })
 
-function applyContentOverrides() {
-  const doc = frame.contentDocument
+function applyContentOverrides(doc = editDoc()) {
   if (!doc) return
   for (const [selector, html] of Object.entries(state.text)) {
     const el = doc.querySelector(selector)
-    if (el) el.innerHTML = html
+    if (el && el.innerHTML !== html) el.innerHTML = html
   }
   for (const [selector, src] of Object.entries(state.images)) {
     const el = doc.querySelector(selector)
-    if (el) el.src = src
+    if (el && el.getAttribute('src') !== src) el.src = src
   }
 }
 
@@ -3213,6 +3399,39 @@ on($('shot-btn'), 'click', async () => {
   }
 })
 
+on($('validate-btn'), 'click', async () => {
+  if (WEB_MODE) {
+    saveStatus.textContent = 'Validation needs the local Node bridge so every size can be rendered.'
+    saveStatus.className = 'bad'
+    return
+  }
+  if (!await saveToDisk()) return
+  saveStatus.textContent = 'Checking every size for text collisions and cropping…'
+  saveStatus.className = ''
+  try {
+    const res = await fetch('/api/validate?dir=' + encodeURIComponent(adDir()))
+    const json = await res.json()
+    if (!json.ok) throw new Error(json.error || 'validation failed')
+    const summary = json.summary || {}
+    if (json.pass) {
+      saveStatus.textContent = 'Validation passed — ' + summary.sizeCount + ' sizes checked; no overlapping or cropped text.'
+      saveStatus.className = 'ok'
+      return
+    }
+    const details = (json.issues || []).slice(0, 3).map((issue) => {
+      const size = issue.width && issue.height ? issue.width + '×' + issue.height : 'size'
+      if (issue.type === 'text-overlap') return size + ': text overlap'
+      if (issue.type === 'text-cropped') return size + ': text cropped (' + (issue.sides || []).join(', ') + ')'
+      return size + ': ' + (issue.message || issue.type)
+    })
+    saveStatus.textContent = 'Validation failed — ' + details.join('; ') + ((json.issues || []).length > 3 ? '…' : '')
+    saveStatus.className = 'bad'
+  } catch (err) {
+    saveStatus.textContent = 'Validation failed: ' + err.message
+    saveStatus.className = 'bad'
+  }
+})
+
 // --- save / export ----------------------------------------------------------
 
 function serializedHtml(doc) {
@@ -3299,6 +3518,7 @@ async function siblingHtmlPaths(adPath) {
     .filter((p) => p !== adPath)
 }
 
+if ($('save-siblings')) $('save-siblings').checked = true
 on($('save-disk-btn'), 'click', saveToDisk)
 
 // --- in-browser code bridge -------------------------------------------------
@@ -3317,7 +3537,7 @@ function copyState() {
 }
 
 function codeElement(selector) {
-  const el = frame.contentDocument?.querySelector(selector)
+  const el = editDoc()?.querySelector(selector)
   if (!el) throw new Error('No layer matched: ' + selector)
   return el
 }
@@ -3339,7 +3559,7 @@ function codeInspect(selector) {
 
 const codeApi = {
   get state() { return copyState() },
-  get html() { return frame.contentDocument?.documentElement.outerHTML || '' },
+  get html() { return editDoc()?.documentElement.outerHTML || '' },
   inspect: codeInspect,
   select(selector) {
     const el = codeElement(selector)

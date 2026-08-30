@@ -18,6 +18,7 @@ import path from 'node:path'
 import {
   repoRoot, resolveSafe, toRepoPath, saveFile, budgetReport, buildAdZip,
   generateImage, screenshot, listAds, listAssets, listTemplates, createAdFromTemplate, DEFAULT_BUDGET,
+  validateAd,
 } from './lib.mjs'
 import { presetsFor, ANIMS } from './src/lib/animations.mjs'
 import { readStateFromHtml, applyStateToHtml, mergeState, emptyState } from './src/lib/emit.mjs'
@@ -165,7 +166,7 @@ const tools = {
   },
 
   screenshot_ad: {
-    description: 'Render an ad at a given size in headless Chrome and return the PNG, so you can look at your own edit and iterate.',
+    description: 'Render an ad at its declared size (or an explicitly supplied size) in headless Chrome and return the PNG, so you can look at your own edit and iterate.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -175,19 +176,53 @@ const tools = {
       },
       required: ['path'],
     },
-    async run({ path: p, width = 300, height = 250, delayMs = 1500 }) {
-      const out = `/.shots/${path.basename(p, path.extname(p))}-${width}x${height}.png`
+    async run({ path: p, width, height, delayMs = 1500 }) {
+      let renderWidth = Number(width)
+      let renderHeight = Number(height)
+      if (!Number.isFinite(renderWidth) || !Number.isFinite(renderHeight)) {
+        const source = await readFile(resolveSafe(p), 'utf8')
+        const match = source.match(/<meta[^>]+name=["']ad\.size["'][^>]+content=["']width=(\d+),height=(\d+)["']/i)
+        if (match) {
+          renderWidth = Number(match[1])
+          renderHeight = Number(match[2])
+        }
+      }
+      if (!Number.isFinite(renderWidth) || !Number.isFinite(renderHeight)) {
+        renderWidth = 300
+        renderHeight = 250
+      }
+      const out = `/.shots/${path.basename(p, path.extname(p))}-${renderWidth}x${renderHeight}.png`
       const saved = await screenshot({
         url: `http://localhost:${BRIDGE_PORT}${p}`,
-        out, width, height, delayMs,
+        out, width: renderWidth, height: renderHeight, delayMs,
       })
       const data = await readFile(resolveSafe(saved))
       return {
         content: [
-          { type: 'text', text: `${saved} — ${width}x${height}, ${data.length} bytes` },
+          { type: 'text', text: `${saved} — ${renderWidth}x${renderHeight}, ${data.length} bytes` },
           { type: 'image', data: data.toString('base64'), mimeType: 'image/png' },
         ],
       }
+    },
+  },
+
+  validate_ad: {
+    description: 'Render every declared size in a creative, return browser-measured x/y/w/h for every direct scene layer, and report text layers that overlap or are cropped by the ad viewport or an overflow ancestor.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dir: { type: 'string', description: 'repo-relative creative directory, e.g. /ads/my-ad' },
+        delayMs: { type: 'number', description: 'settling delay before measuring layout (default 100)' },
+        tolerance: { type: 'number', description: 'pixel tolerance before a collision/crop is reported (default 1)' },
+      },
+      required: ['dir'],
+    },
+    async run({ dir, delayMs = 100, tolerance = 1 }) {
+      return json(await validateAd(resolveSafe(dir), {
+        delayMs,
+        tolerance,
+        baseUrl: 'http://localhost:' + BRIDGE_PORT,
+      }))
     },
   },
 

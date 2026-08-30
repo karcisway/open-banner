@@ -207,14 +207,17 @@ input[type=text], input[type=number], select, textarea {
 
 /* stage */
 #canvas-col { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-#stage-wrap { flex: 1; overflow: auto; display: flex; align-items: center; justify-content: flex-start;
+#stage-wrap { flex: 1; overflow: auto; display: flex; align-items: flex-start; justify-content: stretch;
   background: repeating-conic-gradient(#20232b 0% 25%, #191b21 0% 50%) 50% / 20px 20px; }
-#board-row { display: flex; align-items: flex-start; gap: 28px; padding: 24px; margin: auto; }
-#stage-col { display: flex; flex-direction: column; align-items: center; gap: 8px; flex: none; }
+#board-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); align-items: start; justify-items: center; gap: 18px;
+  width: 100%; min-width: 0; padding: 18px; box-sizing: border-box; margin: 0; }
+#stage-col { position: relative; display: block; flex: none; min-width: 0; min-height: 0; }
 #stage { position: relative; background: #000; box-shadow: 0 0 0 1px #000, 0 20px 60px rgba(0,0,0,.5); flex: none; }
+#stage-col > #stage { position: absolute; left: 0; top: 0; transform-origin: top left; }
+#stage-col > .active-label { position: absolute; left: 0; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #stage iframe { display: block; border: 0; width: 100%; height: 100%; pointer-events: none; }
 #hit-layer { position: absolute; inset: 0; }
-#hit-layer.drop { outline: 2px dashed var(--accent); outline-offset: -2px; background: rgba(79,140,255,.12); }
+#hit-layer.drop, .mp-hit-layer.drop { outline: 2px dashed var(--accent); outline-offset: -2px; background: rgba(79,140,255,.12); }
 .asset { -webkit-user-drag: element; }
 .sel-outline { position: absolute; border: 1.5px solid var(--accent); background: rgba(79,140,255,.08); pointer-events: none; z-index: 5; }
 .sel-outline .handle { position: absolute; width: 9px; height: 9px; margin: -5px 0 0 -5px; background: #fff; border: 1.5px solid var(--accent); border-radius: 2px; pointer-events: auto; box-shadow: 0 1px 3px rgba(0,0,0,.5); }
@@ -232,13 +235,16 @@ input[type=text], input[type=number], select, textarea {
 .sel-outline .tag { display: none; } /* layer name lives in the sidebar list only, not on-canvas */
 .hover-outline { position: absolute; border: 1px dashed rgba(255,255,255,.5); pointer-events: none; z-index: 4; }
 
-/* multi-preview boards — every toggled-on size, full pixel size, side by side
-   so you can see how the same edit reads across breakpoints at a glance */
-#mp-list { display: flex; align-items: flex-start; gap: 28px; }
-.mp-item { flex: none; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+/* multi-editor boards — the iframe keeps its authored CSS pixel dimensions;
+   only the outer board is scaled for the workspace, so layer positions never
+   change just because the artboards are being fit into view */
+#mp-list { display: contents; }
+.mp-item { min-width: 0; cursor: default; display: flex; flex-direction: column; align-items: center; gap: 7px; }
 .mp-item .mp-frame { position: relative; background: repeating-conic-gradient(#20232b 0% 25%, #191b21 0% 50%) 50% / 20px 20px;
-  box-shadow: 0 0 0 1px #000, 0 20px 60px rgba(0,0,0,.5); }
-.mp-item iframe { display: block; border: 0; pointer-events: none; }
+  box-shadow: 0 0 0 1px #000, 0 20px 60px rgba(0,0,0,.5); overflow: hidden; }
+.mp-item iframe { position: absolute; left: 0; top: 0; display: block; border: 0; transform-origin: top left; pointer-events: none; }
+.mp-hit-layer { position: absolute; inset: 0; z-index: 4; cursor: default; }
+.mp-item.selected .mp-frame { box-shadow: 0 0 0 1px var(--accent), 0 20px 60px rgba(0,0,0,.5); }
 .mp-item .mp-label, .active-label { font-size: 11px; color: var(--dim); }
 .mp-item:hover .mp-label { color: var(--fg); }
 
@@ -504,10 +510,98 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .toolbar-check { display: inline-flex; align-items: center; gap: 5px; color: var(--dim); font-size: 10px; white-space: nowrap; }
 .toolbar-check input { margin: 0; accent-color: var(--accent); }
 .toolbar-hint { color: var(--muted); font-size: 10px; }
-#save-status { font-size: 10px; white-space: nowrap; }
-#save-status.ok { color: var(--ok); }
-#save-status.bad { color: var(--bad); }
 .code-trigger { color: #b9ccff; border-color: color-mix(in srgb, var(--accent) 42%, var(--border)); }
+
+/* Compact activity notification. The editor still writes to #save-status,
+   but the full message lives in a short-lived popover instead of the toolbar. */
+.notification-anchor { position: relative; flex: none; }
+.notification-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 25px;
+  padding: 4px 7px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font: 700 10px/1 var(--ui-font);
+  letter-spacing: .01em;
+  transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+.notification-trigger:hover,
+.notification-trigger[aria-expanded="true"] {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+  color: var(--fg);
+}
+.notification-trigger.has-message { color: var(--dim); }
+.notification-trigger.bad { color: var(--bad); }
+.notification-trigger.working { color: var(--accent); }
+.notification-orb {
+  position: relative;
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--muted) 12%, transparent);
+}
+.notification-trigger.has-message:not(.bad):not(.working) .notification-orb {
+  background: var(--ok);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 14%, transparent);
+}
+.notification-trigger.working .notification-orb {
+  background: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent);
+  animation: notification-pulse 1.4s ease-in-out infinite;
+}
+.notification-trigger.bad .notification-orb {
+  background: var(--bad);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--bad) 14%, transparent);
+}
+.notification-chevron { color: var(--muted); font-size: 12px; margin-left: 1px; }
+.popover.notification-popover {
+  left: 0;
+  right: auto;
+  top: calc(100% + 7px);
+  width: min(360px, calc(100vw - 24px));
+  min-width: 285px;
+  padding: 0;
+  overflow: hidden;
+  animation: notification-pop-in .16s ease-out;
+}
+.notification-popover.bad { border-color: color-mix(in srgb, var(--bad) 45%, var(--border-strong)); }
+.notification-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 11px 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+.notification-heading { display: inline-flex; align-items: center; gap: 7px; color: var(--fg); font-size: 10px; font-weight: 750; letter-spacing: .06em; text-transform: uppercase; }
+.notification-pip { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+.notification-popover.bad .notification-pip { background: var(--bad); }
+.notification-popover:not(.bad) .notification-pip { box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 12%, transparent); }
+.notification-close { width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--muted); cursor: pointer; font: 16px/1 var(--ui-font); }
+.notification-close:hover { background: var(--panel3); color: var(--fg); }
+.notification-message { margin: 0; padding: 11px; color: var(--dim); font-size: 11px; line-height: 1.45; }
+.notification-foot { display: flex; justify-content: space-between; gap: 10px; padding: 7px 11px 9px; border-top: 1px solid color-mix(in srgb, var(--border) 55%, transparent); color: var(--muted); font-size: 9px; }
+.notification-source {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+@keyframes notification-pop-in { from { opacity: 0; transform: translateY(-4px) scale(.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
+@keyframes notification-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .42; } }
 
 .popover {
   background: color-mix(in srgb, var(--panel) 96%, #000);
@@ -565,7 +659,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .anim-card:hover, .anim-card.active { background: var(--accent-soft); border-color: var(--accent); }
 
 #canvas-col { background: var(--bg); }
-#stage-wrap { align-items: center; justify-content: center; background: var(--bg); position: relative; }
+#stage-wrap { align-items: flex-start; justify-content: flex-start; background: var(--bg); position: relative; }
 #stage-wrap::before { content: ''; position: absolute; inset: 0; pointer-events: none; background: radial-gradient(circle at 50% 40%, rgba(255,255,255,.035), transparent 48%); }
 #board-row { gap: 24px; padding: 22px; }
 #stage-col { gap: 7px; }

@@ -1,7 +1,11 @@
+<script>
+  import NotificationPopover from './NotificationPopover.svelte'
+</script>
+
 <div id="toolbar2">
   <div class="toolbar-cluster primary-actions">
     <button class="btn small primary" id="save-disk-btn"><span class="tool-glyph">↓</span> Save</button>
-    <span id="save-status"></span>
+    <NotificationPopover />
   </div>
   <span id="mode-label" class="mode-label" aria-label="Storage mode"></span>
   <div class="toolbar-cluster export-actions">
@@ -13,6 +17,7 @@
   <div class="toolbar-cluster project-actions">
     <button class="btn small" id="load-disk-btn"><span class="tool-glyph">↥</span> Open</button>
     <button class="btn small" id="shot-btn"><span class="tool-glyph">▣</span> Capture</button>
+    <button class="btn small" id="validate-btn" title="Check every size for overlapping or cropped text"><span class="tool-glyph">✓</span> Validate</button>
     <button class="btn small code-trigger" id="code-btn">&lt;/&gt; Code lab</button>
   </div>
   <span class="toolbar-divider"></span>
@@ -25,7 +30,7 @@
   <input type="file" id="add-image-input" accept="image/*,video/mp4,video/webm" hidden>
   <button class="btn small danger-ghost" id="delete-el-btn"><span class="tool-glyph">×</span> Delete</button>
   <label class="toolbar-check">
-    <input type="checkbox" id="save-siblings"> all sizes in folder
+    <input type="checkbox" id="save-siblings"> sync all sizes
   </label>
   <div class="spacer"></div>
   <span class="hint toolbar-hint" style="padding:0">Double-click text to edit</span>

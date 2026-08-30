@@ -371,6 +371,229 @@ export async function screenshot({ url, out, width = 300, height = 250, delayMs 
   }
 }
 
+async function adSizeFiles(dir) {
+  const files = await walk(dir)
+  const out = []
+  for (const file of files) {
+    if (!/\.html?$/i.test(file.name)) continue
+    const html = await readFile(file.full, 'utf8')
+    const metaTag = html.match(/<meta\b[^>]*\bname=["']ad\.size["'][^>]*>/i)?.[0] || ''
+    const meta = metaTag.match(/width\s*=\s*(\d+)\s*,\s*height\s*=\s*(\d+)/i)
+    const fallback = file.name.match(/(?:^|\/)(\d{2,4})x(\d{2,4})\.html?$/i)
+    if (!meta && !fallback) continue
+    const width = Number((meta || fallback)[1])
+    const height = Number((meta || fallback)[2])
+    out.push({ path: toRepoPath(file.full), width, height })
+  }
+  return out.sort((a, b) => a.path.localeCompare(b.path))
+}
+
+const validationExpression = [
+  "(async () => {",
+  "  if (document.fonts?.ready) await document.fonts.ready",
+  "  const settleStyle = document.createElement(\"style\")",
+  "  settleStyle.textContent = \"*, *::before, *::after { animation: none !important; transition: none !important; }\"",
+  "  document.head.appendChild(settleStyle)",
+  "  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))",
+  "",
+  "  const scene = document.querySelector(\".scene\") || document.body",
+  "  const viewport = { left: 0, top: 0, right: innerWidth, bottom: innerHeight }",
+  "  const tolerance = Number(window.__openBannerValidationTolerance || 1)",
+  "",
+  "  const visible = (el) => {",
+  "    let node = el",
+  "    while (node && node !== document.documentElement) {",
+  "      const style = getComputedStyle(node)",
+  "      if (style.display === \"none\" || style.visibility === \"hidden\" || Number.parseFloat(style.opacity || \"1\") < 0.01) return false",
+  "      node = node.parentElement",
+  "    }",
+  "    const rect = el.getBoundingClientRect()",
+  "    return rect.width > 0.5 && rect.height > 0.5",
+  "  }",
+  "",
+  "  const textRects = (el) => {",
+  "    const rects = []",
+  "    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)",
+  "    let node = walker.nextNode()",
+  "    while (node) {",
+  "      if (node.nodeValue.trim() && visible(node.parentElement)) {",
+  "        const range = document.createRange()",
+  "        range.selectNodeContents(node)",
+  "        for (const rect of range.getClientRects()) {",
+  "          if (rect.width > 0.5 && rect.height > 0.5) rects.push({ left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height })",
+  "        }",
+  "        range.detach()",
+  "      }",
+  "      node = walker.nextNode()",
+  "    }",
+  "    return rects",
+  "  }",
+  "",
+  "  const selectorFor = (el) => {",
+  "    const index = [...scene.children].indexOf(el) + 1",
+  "    const classes = [...el.classList].filter(Boolean).map((name) => \".\" + name).join(\"\")",
+  "    return \".scene > \" + el.tagName.toLowerCase() + classes + \":nth-child(\" + index + \")\"",
+  "  }",
+  "",
+  "  const clipRectsFor = (el) => {",
+  "    const clips = [viewport]",
+  "    let node = el.parentElement",
+  "    while (node) {",
+  "      const style = getComputedStyle(node)",
+  "      if ([\"hidden\", \"clip\", \"scroll\", \"auto\"].includes(style.overflowX) || [\"hidden\", \"clip\", \"scroll\", \"auto\"].includes(style.overflowY)) {",
+  "        const rect = node.getBoundingClientRect()",
+  "        clips.push({ left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom })",
+  "      }",
+  "      node = node.parentElement",
+  "    }",
+  "    return clips",
+  "  }",
+  "",
+  "  const cropFor = (layer) => {",
+  "    for (const rect of layer.rects) {",
+  "      for (const clip of clipRectsFor(layer.el)) {",
+  "        const sides = []",
+  "        if (rect.left < clip.left - tolerance) sides.push(\"left\")",
+  "        if (rect.top < clip.top - tolerance) sides.push(\"top\")",
+  "        if (rect.right > clip.right + tolerance) sides.push(\"right\")",
+  "        if (rect.bottom > clip.bottom + tolerance) sides.push(\"bottom\")",
+  "        if (sides.length) return { sides, rect, clip }",
+  "      }",
+  "    }",
+  "    const style = getComputedStyle(layer.el)",
+  "    const clippedOverflow = [\"hidden\", \"clip\", \"scroll\", \"auto\"].includes(style.overflowX) || [\"hidden\", \"clip\", \"scroll\", \"auto\"].includes(style.overflowY)",
+  "    if (clippedOverflow && (layer.el.scrollWidth > layer.el.clientWidth + tolerance || layer.el.scrollHeight > layer.el.clientHeight + tolerance)) {",
+  "      return { sides: [ ...(layer.el.scrollWidth > layer.el.clientWidth + tolerance ? [\"right\"] : []), ...(layer.el.scrollHeight > layer.el.clientHeight + tolerance ? [\"bottom\"] : []) ], rect: layer.el.getBoundingClientRect(), clip: layer.el.getBoundingClientRect() }",
+  "    }",
+  "    return null",
+  "  }",
+  "",
+  "  const overlapFor = (left, right) => {",
+  "    for (const a of left.rects) for (const b of right.rects) {",
+  "      const box = { left: Math.max(a.left, b.left), top: Math.max(a.top, b.top), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) }",
+  "      box.width = box.right - box.left",
+  "      box.height = box.bottom - box.top",
+  "      if (box.width > tolerance && box.height > tolerance) return box",
+  "    }",
+  "    return null",
+  "  }",
+  "",
+  "  const round = (value) => Math.round(value * 100) / 100",
+  "  const rectData = (rect) => rect ? { x: round(rect.left), y: round(rect.top), w: round(Number.isFinite(rect.width) ? rect.width : rect.right - rect.left), h: round(Number.isFinite(rect.height) ? rect.height : rect.bottom - rect.top), right: round(rect.right), bottom: round(rect.bottom) } : null",
+  "  const unionRect = (rects) => rects.length ? rects.reduce((out, rect) => ({ left: Math.min(out.left, rect.left), top: Math.min(out.top, rect.top), right: Math.max(out.right, rect.right), bottom: Math.max(out.bottom, rect.bottom) }), { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity }) : null",
+  "  const visibleText = (root) => {",
+  "    const collect = (node) => {",
+  "      if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || \"\"",
+  "      if (node.nodeType !== Node.ELEMENT_NODE) return \"\"",
+  "      if (node.tagName === \"BR\") return \"\\n\"",
+  "      if (node !== root && !visible(node)) return \"\"",
+  "      return [...node.childNodes].map(collect).join(\"\")",
+  "    }",
+  "    return collect(root)",
+  "  }",
+  "  const layers = [...scene.children].map((el) => {",
+  "    const isVisible = visible(el)",
+  "    const rects = isVisible ? textRects(el) : []",
+  "    const contentRect = unionRect(rects)",
+  "    const tag = el.tagName.toLowerCase()",
+  "    const style = getComputedStyle(el)",
+  "    const zIndex = style.zIndex === \"auto\" ? null : Number(style.zIndex)",
+  "    const layerText = isVisible ? visibleText(el) : (el.textContent || \"\")",
+  "    const box = rectData(el.getBoundingClientRect())",
+  "    return { el, rects, selector: selectorFor(el), tag, type: rects.length ? \"text\" : tag === \"img\" ? \"image\" : tag === \"video\" ? \"video\" : \"layer\", visible: isVisible, zIndex: Number.isFinite(zIndex) ? zIndex : null, text: layerText.replace(/\\s+/g, \" \").trim().slice(0, 140), x: box.x, y: box.y, w: box.w, h: box.h, box, contentBox: rectData(contentRect) }",
+  "  })",
+  "  const textLayers = layers.filter((layer) => layer.visible && layer.rects.length)",
+  "",
+  "  const issues = []",
+  "  for (let i = 0; i < textLayers.length; i++) {",
+  "    const cropped = cropFor(textLayers[i])",
+  "    if (cropped) issues.push({ type: \"text-cropped\", selector: textLayers[i].selector, text: textLayers[i].text, sides: cropped.sides, box: textLayers[i].box, contentBox: textLayers[i].contentBox })",
+  "    for (let j = i + 1; j < textLayers.length; j++) {",
+  "      const overlap = overlapFor(textLayers[i], textLayers[j])",
+  "      if (overlap) issues.push({ type: \"text-overlap\", selector: textLayers[i].selector, otherSelector: textLayers[j].selector, text: textLayers[i].text, otherText: textLayers[j].text, overlap })",
+  "    }",
+  "  }",
+  "",
+  "  return { width: innerWidth, height: innerHeight, coordinateSpace: \"ad-viewport-css-px\", viewport: { x: 0, y: 0, w: innerWidth, h: innerHeight }, layers: layers.map(({ el, rects, ...layer }) => layer), issues, pass: issues.length === 0 }",
+  "})()",
+].join("\n")
+
+async function validateSize({ url, width, height, delayMs = 100, tolerance = 1 }) {
+  const chrome = await findChrome()
+  if (!chrome) throw new Error('no Chrome/Edge binary found; set OPEN_BANNER_CHROME to one')
+  const profile = path.join(os.tmpdir(), 'open-banner-validate-' + process.pid + '-' + Date.now())
+  await mkdir(profile, { recursive: true })
+  const child = spawn(chrome, [
+    '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run',
+    '--no-default-browser-check', '--disable-extensions', '--mute-audio',
+    '--user-data-dir=' + profile, '--remote-debugging-port=0', 'about:blank',
+  ], { cwd: repoRoot, stdio: 'ignore' })
+
+  try {
+    const port = await waitForDevToolsPort(profile)
+    const target = await (await fetch('http://127.0.0.1:' + port + '/json/new?about:blank', { method: 'PUT' })).json()
+    const client = await cdp(target.webSocketDebuggerUrl)
+    await client.send('Page.enable')
+    await client.send('Runtime.enable')
+    await client.send('Emulation.setDeviceMetricsOverride', {
+      width, height, deviceScaleFactor: 1, mobile: false, screenWidth: width, screenHeight: height,
+    })
+    await client.send('Page.navigate', { url })
+    await client.once('Page.loadEventFired')
+    await sleep(Math.max(0, delayMs))
+    const expression = 'window.__openBannerValidationTolerance = ' + (Number(tolerance) || 1) + ';' + validationExpression
+    const result = await client.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+    client.close()
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || 'validation script failed')
+    return result.result?.value || { width, height, layers: [], issues: [{ type: 'validation-error', message: 'no result returned' }], pass: false }
+  } finally {
+    child.kill()
+  }
+}
+
+/**
+ * Render every declared size in a creative and check visible text layers for
+ * pairwise overlap and for glyphs clipped by the ad viewport or an overflow
+ * ancestor. The result is intentionally structured for both the UI and MCP.
+ */
+export async function validateAd(dir, {
+  delayMs = 100,
+  tolerance = 1,
+  baseUrl = 'http://localhost:' + (Number(process.env.OPEN_BANNER_PORT) || 8791),
+} = {}) {
+  const files = await adSizeFiles(dir)
+  if (!files.length) throw new Error('no ad size HTML files found')
+  const checked = []
+  for (const file of files) {
+    try {
+      const result = await validateSize({
+        url: (baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl) + file.path,
+        width: file.width,
+        height: file.height,
+        delayMs,
+        tolerance,
+      })
+      checked.push({ ...file, ...result })
+    } catch (err) {
+      checked.push({ ...file, layers: [], issues: [{ type: 'render-error', message: String(err.message || err) }], pass: false })
+    }
+  }
+  const issues = checked.flatMap((result) => result.issues.map((issue) => ({ ...issue, path: result.path, width: result.width, height: result.height })))
+  return {
+    directory: toRepoPath(dir),
+    pass: checked.every((result) => result.pass),
+    checked,
+    summary: {
+      sizeCount: checked.length,
+      layerCount: checked.reduce((sum, result) => sum + result.layers.length, 0),
+      overlapCount: issues.filter((issue) => issue.type === 'text-overlap').length,
+      croppedCount: issues.filter((issue) => issue.type === 'text-cropped').length,
+      errorCount: issues.filter((issue) => !['text-overlap', 'text-cropped'].includes(issue.type)).length,
+    },
+    issues,
+  }
+}
+
 export async function saveFile(relPath, content, encoding = 'utf8') {
   const full = resolveSafe(relPath)
   await mkdir(path.dirname(full), { recursive: true })
