@@ -6,7 +6,8 @@
 // read them, generate art, patch position/animation state, take a real headless
 // screenshot to look at what it just did, weigh the bundle against the Google
 // Ads 150 KB cap, and export the ZIP. Every write pings the running bridge
-// server so an open editor tab live-reloads.
+// server so an open editor tab live-reloads. Export is gated by the same
+// browser-measured quality check used by the editor.
 //
 // Register it (Claude Code):
 //   claude mcp add open-banner -- node <repo>/mcp-server.mjs
@@ -18,7 +19,7 @@ import path from 'node:path'
 import {
   repoRoot, resolveSafe, toRepoPath, saveFile, budgetReport, buildAdZip,
   generateImage, screenshot, listAds, listAssets, listTemplates, createAdFromTemplate, DEFAULT_BUDGET,
-  validateAd,
+  validateAd, preflightAd,
 } from './lib.mjs'
 import { presetsFor, ANIMS } from './src/lib/animations.mjs'
 import { readStateFromHtml, applyStateToHtml, mergeState, emptyState } from './src/lib/emit.mjs'
@@ -110,10 +111,10 @@ const tools = {
   patch_ad: {
     description:
       'Merge a partial editor state into an ad and re-emit its CSS. Patch shape: '
-      + '{ timeline?: {duration}, overrides?: { default|breakpoint1|breakpoint2: { "<css selector>": '
-      + '{ left?, top?, width?, height? (percent), rotate? (degrees), zIndex?, in?: {preset, delay, duration, ease?, opts?}, '
+      + '{ timeline?: {duration}, quality?: {stopFrame?: "final"}, overrides?: { default|breakpoint1|breakpoint2: { "<css selector>": '
+      + '{ left?, top?, width?, height? (percent), display?, rotate? (degrees), zIndex?, in?: {preset, delay, duration, ease?, opts?}, '
       + 'out?: {preset, delay, duration, ease?, opts?}, amb?: {preset, delay, duration, ease?, opts?} (an ambient loop such as slow-zoom, running while the layer is on screen and stopping at 30s) } } }, text?: {selector: html}, images?: {selector: src} }. '
-      + 'To reveal a headline word by word, put `<span class="ob-part">` around each word with write_file, then give each one its own `in` with stepped delays. '
+      + 'To reveal a headline word by word, put `<span class="ob-part">` around each word with write_file, then give each one its own `in` with stepped delays. For a narrow strip, use two block `.ob-part` spans, mark the final one with `data-ob-stop-frame="true"`, give the first an `endMs` and the second a `startMs`, and leave the final one without an exit. '
       + 'Only keyframes for the presets used are written into the file.',
     inputSchema: {
       type: 'object',
@@ -207,18 +208,46 @@ const tools = {
   },
 
   validate_ad: {
-    description: 'Render every declared size in a creative, return browser-measured x/y/w/h for every direct scene layer, and report text layers that overlap or are cropped by the ad viewport or an overflow ancestor.',
+    description: 'Render every declared size and run the mandatory quality gate. It samples paused interval points, the end of every finite entrance animation, and deterministic random points; text collision pairs are ignored while either layer is in a visual transition. It also enforces a minimum 4px gap between independent text layers and a size-aware 5px+ frame margin, then runs the stable bbox/timing preflight with safe-frame relocation proposals or a layout-required recommendation.',
     inputSchema: {
       type: 'object',
       properties: {
         dir: { type: 'string', description: 'repo-relative creative directory, e.g. /ads/my-ad' },
         delayMs: { type: 'number', description: 'settling delay before measuring layout (default 100)' },
         tolerance: { type: 'number', description: 'pixel tolerance before a collision/crop is reported (default 1)' },
+        minFontSize: { type: 'number', description: 'minimum computed text font size in CSS pixels (default 10)' },
+        minLineHeight: { type: 'number', description: 'minimum measured text line box height in CSS pixels (default 8)' },
+        motionSampleStepMs: { type: 'number', description: 'milliseconds between animation collision samples (default 250, minimum 50)' },
+        randomMotionSamples: { type: 'number', description: 'deterministic paused random samples per motion pass (default 5)' },
+      },
+      required: ['dir'],
+    },
+    async run({ dir, delayMs = 100, tolerance = 1, minFontSize = 10, minLineHeight = 8, motionSampleStepMs = 250, randomMotionSamples = 5 }) {
+      return json(await validateAd(resolveSafe(dir), {
+        delayMs,
+        tolerance,
+        minFontSize,
+        minLineHeight,
+        motionSampleStepMs,
+        randomMotionSamples,
+        baseUrl: 'http://localhost:' + BRIDGE_PORT,
+      }))
+    },
+  },
+
+  preflight_ad: {
+    description: 'Run the layout/timing preflight without screenshots or motion sampling. It measures text bboxes at each declared size, checks the size-aware safe frame and 4px inter-layer gap, intersects only stable timing windows, and returns a deterministic auto-relocation proposal when possible; otherwise it marks the item layout-required for the agent to redesign.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dir: { type: 'string', description: 'repo-relative creative directory, e.g. /ads/my-ad' },
+        delayMs: { type: 'number', description: 'settling delay before measuring layout (default 100)' },
+        tolerance: { type: 'number', description: 'pixel tolerance before a collision is reported (default 1)' },
       },
       required: ['dir'],
     },
     async run({ dir, delayMs = 100, tolerance = 1 }) {
-      return json(await validateAd(resolveSafe(dir), {
+      return json(await preflightAd(resolveSafe(dir), {
         delayMs,
         tolerance,
         baseUrl: 'http://localhost:' + BRIDGE_PORT,
@@ -249,7 +278,7 @@ const tools = {
   },
 
   export_zip: {
-    description: 'Build the upload-ready ZIP (referenced files only) and write it to disk. Fails loudly if it is over the limit.',
+    description: 'Run the mandatory quality check for every declared size, including stable bbox/timing preflight and paused motion samples, then build the upload-ready ZIP (referenced files only). Fails if text is too small, stable text overlaps/crops, the final stop frame is missing text, or the bundle is over the limit.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -262,6 +291,10 @@ const tools = {
     },
     async run({ dir, out, limit = DEFAULT_BUDGET, force }) {
       const full = resolveSafe(dir)
+      const quality = await validateAd(full, { baseUrl: 'http://localhost:' + BRIDGE_PORT })
+      if (!quality.pass) {
+        return json({ ok: false, reason: 'quality check failed', quality }, true)
+      }
       const report = await budgetReport(full, { limit })
       if (!report.pass && !force) {
         return json({ ok: false, reason: 'over budget', ...report }, true)
@@ -295,7 +328,7 @@ async function handle(msg) {
       instructions:
         `Banner editor for HTML5 display ads rooted at ${repoRoot}. Typical loop: list_templates / list_ads -> `
         + 'new_ad_from_template or read_ad -> '
-        + 'generate_image / patch_ad -> screenshot_ad to see the result -> iterate -> check_budget -> export_zip. '
+        + 'generate_image / patch_ad -> preflight_ad to inspect bbox/timing collisions -> screenshot_ad to see the result -> iterate -> validate_ad -> check_budget -> export_zip. Export is quality-gated. '
         + `Every creative must fit ${DEFAULT_BUDGET} bytes. Animation presets come from list_animations. `
         + `screenshot_ad needs the bridge server running: node server.mjs`,
     }

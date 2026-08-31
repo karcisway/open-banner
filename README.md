@@ -156,8 +156,15 @@ did nothing.
 ▶ plays the creative through the iframe's real CSS animations (space bar too),
 ■ returns to zero, **⇥** jumps to the settled frame — after every entrance,
 before any exit — which is also where a freshly loaded ad lands, so you are
-never editing a frame where half the layers are still transparent. Clicking the
-ruler scrubs. The total length (default 8000 ms) is saved with the creative.
+never editing a frame where half the layers are still transparent. The final
+pass intentionally keeps the creative visible as a real stop frame. Clicking
+the ruler scrubs. The total length (default 8000 ms) is saved with the creative.
+
+The timeline transport starts in **Shared timing** mode, so all formats stay in
+sync as before. Turn it off to give each declared size its own duration, loop
+mark and repeat count. Saving with **all sizes in folder** keeps those per-format
+timelines in their matching HTML files, while the live preview row renders each
+format with its own timing.
 
 **Animation library** — pick a preset per slot in the inspector:
 
@@ -195,6 +202,11 @@ each piece gets its own selector, its own timeline track and its own animation.
 word-by-word reveal. **Unsplit** unwraps them again and drops the overrides that
 pointed at the pieces. Clicking the canvas still selects the whole text layer
 first; a second click inside it selects the individual piece.
+
+On short horizontal formats (height ≤ 100px), long plain-text layers are
+automatically split into two readable timeline scenes when they would be too
+tight. The second scene is marked as the final stop copy and has no exit, so
+the ad finishes with readable text instead of a blank or partial frame.
 
 **Generate art** — prompt, output path relative to the ad's folder,
 size/quality/background, **Generate**. This calls the `image-gen` skill's
@@ -270,6 +282,7 @@ claude mcp add open-banner -- node <repo>/mcp-server.mjs
 | `patch_ad` | merge a partial state (position, z-index, In/Out animation, text, image src) and re-emit the CSS; `applyToSiblings` writes it to every size |
 | `generate_image` | gpt-image-2 through the local ChatGPT-OAuth proxy |
 | `screenshot_ad` | headless-Chrome render, returned as an image — the model sees its own edit |
+| `preflight_ad` | measure stable text bboxes and timing windows before screenshots; returns relocation deltas or marks a collision layout-required |
 | `list_assets` | images/videos in a creative folder with sizes |
 | `check_budget` | what an export would ship vs. the limit, heaviest files, what was excluded |
 | `export_zip` | build the upload ZIP; refuses to go over the limit without `force` |
@@ -286,13 +299,28 @@ reloads itself — so you can watch a model work.
 Chrome/Edge install; point `OPEN_BANNER_CHROME` at the binary if it isn't in the
 usual place, and `OPEN_BANNER_PORT` at the bridge if you moved it.
 
-The Validate action and the MCP validate_ad tool render every declared size in
-the creative, then report visible text layers that overlap or are clipped by
-the ad viewport or an overflow ancestor. It measures the browser's actual
-text-node rectangles, so it catches collisions caused by wrapping and font
-metrics before an export is handed off. Each returned layer includes browser
-CSS-pixel `x`, `y`, `w`, and `h` coordinates (also grouped under `box`), while
-text layers additionally include their measured `contentBox`.
+The Quality check action and the MCP validate_ad tool render every declared size in
+the creative. They pause at regular intervals, at the end of every finite
+entrance animation, and at deterministic random points. A collision is ignored
+while either involved layer is still in a visual transition, then checked again
+once both layers are stable. The same run includes the bbox/timing preflight;
+stable collisions return the two selectors, overlap window, and a heuristic
+pixel/percentage relocation proposal, or `layout-required` when no safe move
+fits the viewport. Text must keep at least 4px from other independent text
+boxes and a 5px minimum frame margin (slightly larger on taller formats), and
+relocation proposals use that inset safe viewport too. Static layout, settled,
+and stop frames also check clipping, text below the 10px minimum, and required
+final-frame copy.
+Each returned layer includes browser CSS-pixel `x`, `y`, `w`, and `h`
+coordinates (also grouped under `box`), while text layers additionally include
+their measured `contentBox`, computed minimum font size, and frame snapshots.
+Save runs the check automatically, and HTML/ZIP export is blocked until every
+size passes.
+
+Run `npm run test:quality-browser` for the headless regression fixture: its
+static, settled, and stop frames are clean, and two nested text fragments cross
+only while their entrance transforms are active, so the quality gate deliberately
+ignores that transition overlap.
 
 The editor opens every declared size as a live, editable board by default. The
 boards are fitted visually with an outer scale only; their authored CSS pixel

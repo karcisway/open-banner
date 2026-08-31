@@ -4,8 +4,11 @@
 
 import { presetsFor, defaultsFor, suggestedEase, ANIMS, keyframeBody } from './animations.mjs'
 import {
-  emptyState, buildCssBlock, applyStateToHtml, readStateFromHtml, mergeState, CSS_MARKER,
+  emptyState, buildCssBlock, applyStateToHtml, readStateFromHtml, mergeState, stateForSize, CSS_MARKER,
 } from './emit.mjs'
+import {
+  MIN_TEXT_FONT_SIZE_PX, MIN_TEXT_LINE_HEIGHT_PX, isNarrowHorizontalSize, splitCopy,
+} from './quality.mjs'
 import {
   WEB_MODE, appUrl, bufferToDataUrl, fileToDataUrl, getWebFile, getWebProject, listWebAds, listWebFiles,
   putWebFile, putWebProject, staticManifest, webAssets, webBudget, htmlWithBase,
@@ -94,6 +97,8 @@ const selPanel = $('sel-panel')
 const selTag = $('sel-tag')
 const exportOut = $('export-out')
 const saveStatus = $('save-status')
+const qualityBadge = $('quality-badge')
+const qualityLabel = $('quality-label')
 const modeLabel = $('mode-label')
 if (modeLabel) {
   modeLabel.textContent = WEB_MODE ? 'Web mode · IndexedDB' : 'Local bridge'
@@ -141,6 +146,7 @@ function confirmDialog({ title, body, confirmLabel = 'Confirm' }) {
 
 let state = previousSession?.state || emptyState()
 let canvas = previousSession?.canvas || { w: 300, h: 250 }   // the size being previewed
+let activeTimelineKey = null
 let filesBySize = new Map()        // "300x250" -> repo path of that size's HTML
 let selectedEl = null
 let selectedSelector = null
@@ -149,9 +155,178 @@ let selBox = null
 let dragging = null
 let editingText = false
 let lastGeneratedRelSrc = null
+let lastQuality = null
 const hidden = new Set() // hidden while editing; never saved
 let visibleBoards = new Set(previousSession?.visibleBoards || []) // sizeKey()s currently shown as artboards, Photoshop-style
+let boardSort = previousSession?.boardSort || 'masonry'
+let boardGap = Number.isFinite(previousSession?.boardGap) ? previousSession.boardGap : 12
 let clickCycle = { x: -1, y: -1, stack: [], i: -1 } // repeat-click-in-place picks the next layer down, Blender-style
+
+const boardSortField = $('board-sort')
+const boardGapField = $('board-gap')
+const boardReset = $('board-reset')
+if (boardSortField) {
+  if (!['masonry', 'declared', 'width', 'height', 'area'].includes(boardSort)) boardSort = 'masonry'
+  boardSortField.value = boardSort
+  on(boardSortField, 'change', () => {
+    boardSort = boardSortField.value
+    fitBoardLayout()
+  })
+}
+if (boardGapField) {
+  boardGap = Math.max(4, Math.min(48, Number(boardGap) || 12))
+  boardGapField.value = String(boardGap)
+  on(boardGapField, 'input', () => {
+    boardGap = Math.max(4, Math.min(48, Number(boardGapField.value) || 12))
+    boardGapField.value = String(boardGap)
+    fitBoardLayout()
+  })
+}
+on(boardReset, 'click', () => {
+  boardSort = 'masonry'
+  boardGap = 12
+  if (boardSortField) boardSortField.value = boardSort
+  if (boardGapField) boardGapField.value = String(boardGap)
+  fitBoardLayout()
+})
+
+function cloneData(value) {
+  return value == null ? value : JSON.parse(JSON.stringify(value))
+}
+
+function setQualityBadge(kind, label, title = label) {
+  if (!qualityBadge) return
+  qualityBadge.className = 'quality-badge ' + (kind || 'pending')
+  qualityBadge.title = title
+  if (qualityLabel) qualityLabel.textContent = label
+}
+
+function invalidateQuality() {
+  lastQuality = null
+  setQualityBadge('pending', 'QC pending', 'Quality check runs on every saved/exported creative')
+}
+
+function qualityIssueLabel(issue) {
+  const size = issue.width && issue.height ? issue.width + '×' + issue.height : 'size'
+  if (issue.type === 'text-overlap') {
+    const timing = issue.phase === 'motion' && issue.firstSeenAtMs != null
+      ? ' during motion at ' + (issue.firstSeenAtMs / 1000).toFixed(2) + 's'
+      : issue.phase ? ' (' + issue.phase + ')' : ''
+    const resolution = issue.preflight?.resolution === 'auto-relocate'
+      ? ' — relocation suggested'
+      : issue.preflight?.resolution === 'layout-required' ? ' — new layout required' : ''
+    return size + ': text overlap' + timing + resolution
+  }
+  if (issue.type === 'preflight-overlap') {
+    const window = issue.timeWindow
+      ? ' ' + (issue.timeWindow.startMs / 1000).toFixed(2) + '–' + (issue.timeWindow.endMs / 1000).toFixed(2) + 's'
+      : ''
+    const action = issue.resolution === 'auto-relocate' ? ' — relocation suggested' : ' — new layout required'
+    return size + ': stable layout overlap' + window + action
+  }
+  if (issue.type === 'preflight-text-gap') {
+    const gap = issue.gap != null ? ' (' + Number(issue.gap).toFixed(1) + 'px gap)' : ''
+    const action = issue.resolution === 'auto-relocate' ? ' — relocation suggested' : ' — new layout required'
+    return size + ': text layers too close' + gap + action
+  }
+  if (issue.type === 'preflight-frame-margin') {
+    const sides = (issue.sides || []).join(', ')
+    const action = issue.resolution === 'auto-relocate' ? ' — relocation suggested' : ' — new layout required'
+    return size + ': text too close to frame' + (sides ? ' (' + sides + ')' : '') + action
+  }
+  if (issue.type === 'text-too-close') {
+    return size + ': text layers are ' + Number(issue.gap || 0).toFixed(1) + 'px apart (min ' + (issue.minimum ?? 4) + 'px)'
+  }
+  if (issue.type === 'text-frame-margin') {
+    return size + ': text needs ' + (issue.minimum ?? 5) + 'px frame margin (' + (issue.sides || []).join(', ') + ')'
+  }
+  if (issue.type === 'text-cropped') return size + ': text cropped (' + (issue.sides || []).join(', ') + ')'
+  if (issue.type === 'text-too-small') {
+    if (issue.lineHeight != null) return size + ': line box too small (' + Number(issue.lineHeight).toFixed(1) + 'px; min ' + (issue.minimumLineHeight ?? 8) + 'px)'
+    return size + ': text too small (' + Number(issue.fontSize).toFixed(1) + 'px; min ' + (issue.minimum ?? 10) + 'px)'
+  }
+  if (issue.type === 'stop-frame-missing-text') return size + ': missing text on final stop frame'
+  return size + ': ' + (issue.message || issue.type)
+}
+
+function qualityStatusMessage(result) {
+  if (!result) return 'Quality check unavailable.'
+  const summary = result.summary || {}
+  if (result.pass) {
+    const sampling = (summary.sampledBoundaryCount || 0) + ' entrance boundaries + ' + (summary.sampledRandomCount || 0) + ' random paused states'
+    return 'Quality passed — ' + (summary.sizeCount || 0) + ' sizes checked; ' + sampling + ', transition overlays ignored while moving, and text spacing/safe margins are clear.'
+  }
+  const details = (result.issues || []).slice(0, 3).map(qualityIssueLabel)
+  return 'Quality failed — ' + (details.join('; ') || 'review the creative') + ((result.issues || []).length > 3 ? '…' : '')
+}
+
+async function runQualityCheck({ quiet = false } = {}) {
+  if (WEB_MODE) {
+    setQualityBadge('pending', 'QC bridge needed', 'Run the local bridge to validate every declared size and the final stop frame')
+    if (!quiet) {
+      saveStatus.textContent = 'Quality check needs the local Node bridge so every size and the final stop frame can be rendered.'
+      saveStatus.className = 'bad'
+    }
+    return null
+  }
+  if (!quiet) {
+    saveStatus.textContent = 'Checking every size: text size, collisions, cropping, and final stop frame…'
+    saveStatus.className = ''
+  }
+  try {
+    const res = await fetch('/api/validate?dir=' + encodeURIComponent(adDir()))
+    const json = await res.json()
+    if (!json.ok) throw new Error(json.error || 'quality check failed')
+    lastQuality = json
+    setQualityBadge(
+      json.pass ? 'ok' : 'bad',
+      json.pass ? 'QC passed' : 'QC issues',
+      qualityStatusMessage(json),
+    )
+    if (!quiet) {
+      saveStatus.textContent = qualityStatusMessage(json)
+      saveStatus.className = json.pass ? 'ok' : 'bad'
+    }
+    return json
+  } catch (err) {
+    lastQuality = null
+    setQualityBadge('bad', 'QC error', 'Quality check failed: ' + err.message)
+    if (!quiet) {
+      saveStatus.textContent = 'Quality check failed: ' + err.message
+      saveStatus.className = 'bad'
+    }
+    return null
+  }
+}
+
+function ensureTimelineModel() {
+  if (!state.timeline) state.timeline = cloneData(emptyState().timeline)
+  if (!state.timelineMode) state.timelineMode = 'shared'
+  if (!state.timelineBySize) state.timelineBySize = {}
+  if (!state.quality) state.quality = cloneData(emptyState().quality)
+}
+
+function rememberActiveTimeline() {
+  ensureTimelineModel()
+  if (state.timelineMode !== 'per-size' || !activeTimelineKey) return
+  state.timelineBySize[activeTimelineKey] = cloneData(state.timeline)
+}
+
+function selectTimelineForSize(key) {
+  ensureTimelineModel()
+  activeTimelineKey = key || activeTimelineKey
+  if (state.timelineMode !== 'per-size' || !activeTimelineKey) return
+  if (state.timelineBySize[activeTimelineKey]) {
+    state.timeline = { ...state.timeline, ...cloneData(state.timelineBySize[activeTimelineKey]) }
+  } else {
+    state.timelineBySize[activeTimelineKey] = cloneData(state.timeline)
+  }
+}
+
+function sizeKeyFromPath(path) {
+  const m = String(path || '').match(/(?:^|\/)(\d{2,4})x(\d{2,4})\.html?$/i)
+  return m ? `${m[1]}x${m[2]}` : null
+}
 
 function editDoc() {
   return editSurface?.frame?.contentDocument || frame.contentDocument
@@ -190,8 +365,26 @@ function currentBp() {
   return breakpointKeyFor(w, h)
 }
 
+function currentFormatKey() {
+  const { w, h } = editSurface?.size || currentDims()
+  return sizeKey(w, h)
+}
+
+function fontSizeForSelection(existing) {
+  const sized = existing?.fontSizeBySize?.[currentFormatKey()]
+  if (sized != null && Number.isFinite(Number(sized))) return Number(sized)
+  if (existing?.fontSize != null && Number.isFinite(Number(existing.fontSize))) return Number(existing.fontSize)
+  return parseFloat(getComputedStyle(selectedEl).fontSize) || 12
+}
+
 function setDims(w, h) {
   canvas = { w, h }
+  selectTimelineForSize(sizeKey(w, h))
+  const durationField = $('tl-duration')
+  if (durationField) {
+    durationField.value = state.timeline?.duration || 8000
+    lastDuration = timelineDuration()
+  }
   editSurface = mainSurface
   mainSurface.size = { w, h }
   for (const el of [stage, frame, hitLayer]) {
@@ -248,7 +441,7 @@ function refreshPreviews() {
     item.className = 'mp-item'
     const fr = document.createElement('div')
     fr.className = 'mp-frame'
-    const boardHtml = html
+    const boardHtml = applyStateToHtml(html, state, sizeKey(size.w, size.h))
       .replace(/(<meta[^>]*name=["']ad\.size["'][^>]*content=["'])[^"']*(["'])/i, `$1width=${size.w},height=${size.h}$2`)
       .replace(/(html\s*,\s*body\s*\{[^}]*?width:\s*)\d+px([^}]*?height:\s*)\d+px/i, `$1${size.w}px$2${size.h}px`)
     const ifr = document.createElement('iframe')
@@ -273,6 +466,12 @@ function refreshPreviews() {
       applyContentOverrides(ifr.contentDocument)
       applyLiveCssToDocument(ifr.contentDocument)
       syncSurfaceAnimations(surface)
+      if (autoSplitNarrowFromSurface(surface)) {
+        rebuildLive()
+        saveStatus.textContent = 'Split long strip copy into two readable scenes; the second scene is the final stop frame.'
+        saveStatus.className = 'ok'
+        return
+      }
       fitBoardLayout()
     })
     mpList.appendChild(item)
@@ -283,27 +482,54 @@ function refreshPreviews() {
 function fitBoardLayout() {
   const wrap = $('stage-wrap')
   if (!wrap || !boardRow) return
+  const declaredIndex = new Map(projectSizes().map((size, index) => [sizeKey(size.w, size.h), index]))
   const boards = [{ surface: mainSurface, host: stageCol, size: { ...canvas }, label: stageLabel }, ...[...previewSurfaces.values()].map((surface) => ({ surface, host: surface.item, size: surface.size }))]
+    .map((board) => ({ ...board, declaredIndex: declaredIndex.get(sizeKey(board.size.w, board.size.h)) ?? Number.MAX_SAFE_INTEGER }))
   if (!boards.length) return
-  // Keep these in lockstep with #board-row's authored gap and padding. The
-  // boards are scaled to the space the grid actually gives them, so a stale
-  // estimate here can create a last-column scrollbar at narrow widths.
-  const gap = 24
-  const padding = 44
+  const ordered = boardSort === 'masonry' || boardSort === 'declared'
+    ? boards
+    : boards.slice().sort((a, b) => {
+      const av = boardSort === 'width' ? a.size.w : boardSort === 'height' ? a.size.h : a.size.w * a.size.h
+      const bv = boardSort === 'width' ? b.size.w : boardSort === 'height' ? b.size.h : b.size.w * b.size.h
+      return bv - av || a.declaredIndex - b.declaredIndex
+    })
+  const gap = Math.max(4, Math.min(48, Number(boardGap) || 12))
+  const padding = 14
   const minCell = 180
-  const availableW = Math.max(minCell, wrap.clientWidth - padding)
-  const cols = Math.max(1, Math.min(boards.length, Math.floor((availableW + gap) / (minCell + gap))))
+  const availableW = Math.max(minCell, wrap.clientWidth - padding * 2)
+  // Three columns is the useful maximum for a mixed set of ad formats. A
+  // width-only calculation put all five boards on one long shelf on wide
+  // monitors, which made the tall format fall below the fold and stopped
+  // masonry from behaving like masonry.
+  const widthCols = Math.max(1, Math.min(boards.length, Math.floor((availableW + gap) / (minCell + gap))))
+  const cols = boardSort === 'masonry' ? Math.min(3, widthCols) : widthCols
   const cellW = Math.max(minCell, (availableW - gap * (cols - 1)) / cols)
-  const rows = Math.ceil(boards.length / cols)
-  const availableH = Math.max(190, wrap.clientHeight - padding)
-  const rowH = Math.max(150, (availableH - gap * (rows - 1)) / rows)
-  boardRow.style.gridAutoRows = `${Math.floor(rowH)}px`
+  const rows = Math.max(1, Math.ceil(boards.length / cols))
+  const availableH = Math.max(0, wrap.clientHeight - padding * 2 - gap * (rows - 1))
+  const rowH = availableH > 0 ? availableH / rows : Infinity
+  const colHeights = Array.from({ length: cols }, () => padding)
 
-  for (const board of boards) {
-    const scale = Math.min(1, cellW / board.size.w, rowH / Math.max(1, board.size.h + 24))
-    board.surface.scale = Math.max(.18, scale)
-    const visualW = board.size.w * board.surface.scale
-    const visualH = board.size.h * board.surface.scale
+  for (const board of ordered) {
+    const widthScale = cellW / board.size.w
+    // Fit each masonry row to the visible stage height too. This is what
+    // keeps all declared formats in view when the timeline is expanded.
+    const heightScale = Number.isFinite(rowH) ? rowH / (board.size.h + 26) : 1
+    const scale = Math.max(.18, Math.min(1, widthScale, heightScale))
+    const visualW = board.size.w * scale
+    const visualH = board.size.h * scale
+    const labelGap = 7
+    const labelH = 13
+    const col = colHeights.indexOf(Math.min(...colHeights))
+    const x = padding + col * (cellW + gap) + (cellW - visualW) / 2
+    const y = colHeights[col]
+    const hostH = visualH + labelGap + labelH
+    board.surface.scale = scale
+    board.host.style.position = 'absolute'
+    board.host.style.left = `${x}px`
+    board.host.style.top = `${y}px`
+    board.host.style.width = `${visualW}px`
+    board.host.style.height = `${hostH}px`
+    colHeights[col] += hostH + gap
     if (board.surface === mainSurface) {
       stage.style.transformOrigin = 'top left'
       stage.style.transform = `scale(${board.surface.scale})`
@@ -321,6 +547,10 @@ function fitBoardLayout() {
       ifr.style.transform = `scale(${board.surface.scale})`
     }
   }
+  const contentHeight = Math.max(...colHeights) - gap + padding
+  const contentWidth = padding * 2 + cols * cellW + gap * (cols - 1)
+  boardRow.style.width = `${Math.max(wrap.clientWidth, contentWidth)}px`
+  boardRow.style.height = `${Math.max(wrap.clientHeight, contentHeight)}px`
   if (selectedEl) requestAnimationFrame(syncSelectionOutline)
 }
 
@@ -419,7 +649,7 @@ async function createSizeFile(size) {
   const doc = frame.contentDocument
   if (!doc) return
   const key = sizeKey(size.w, size.h)
-  let html = serializedHtml(doc)
+  let html = serializedHtml(doc, key)
   html = html
     .replace(/(<meta[^>]*name=["']ad\.size["'][^>]*content=["'])[^"']*(["'])/i, `$1width=${size.w},height=${size.h}$2`)
     .replace(/(html\s*,\s*body\s*\{[^}]*?width:\s*)\d+px([^}]*?height:\s*)\d+px/i, `$1${size.w}px$2${size.h}px`)
@@ -473,6 +703,113 @@ const PART_CLASS = 'ob-part'
 /** The split pieces of a text layer, in document order. */
 function partsOf(el) {
   return el ? [...el.querySelectorAll('.' + PART_CLASS)] : []
+}
+
+function visibleTextFor(el) {
+  return (el?.textContent || '').replace(/\s+/g, ' ').trim()
+}
+
+function measuredTextRect(el) {
+  if (!el) return null
+  const range = el.ownerDocument.createRange()
+  range.selectNodeContents(el)
+  const rects = [...range.getClientRects()].filter((rect) => rect.width > 0.5 && rect.height > 0.5)
+  range.detach()
+  if (!rects.length) return null
+  return rects.reduce((out, rect) => ({
+    left: Math.min(out.left, rect.left),
+    top: Math.min(out.top, rect.top),
+    right: Math.max(out.right, rect.right),
+    bottom: Math.max(out.bottom, rect.bottom),
+  }), { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity })
+}
+
+function timingForSize(key) {
+  const base = state.timeline || emptyState().timeline
+  return state.timelineMode === 'per-size'
+    ? { ...base, ...(state.timelineBySize?.[key] || {}) }
+    : base
+}
+
+/**
+ * On short horizontal formats, a long plain-text layer is more useful as two
+ * readable beats than as one tiny line. The first beat exits at the handoff;
+ * the second beat deliberately has no exit and is marked as the final stop
+ * copy. Rich layers are left alone so their inline art direction is not lost.
+ */
+function splitNarrowTextLayer(selector, text, size) {
+  if (state.quality?.autoSplitNarrow === false) return false
+  const sourceDoc = frame.contentDocument
+  const sourceEl = sourceDoc?.querySelector(selector)
+  if (!sourceEl || partsOf(sourceEl).length || sourceEl.querySelector('*')) return false
+  const [firstCopy, secondCopy] = splitCopy(text)
+  if (!firstCopy || !secondCopy) return false
+
+  const doc = sourceEl.ownerDocument
+  const makePart = (copy, index, stop) => {
+    const part = doc.createElement('span')
+    part.className = PART_CLASS + ' ob-auto-scene-copy'
+    part.dataset.obScene = String(index)
+    part.dataset.obStopFrame = stop ? 'true' : 'false'
+    part.style.display = 'inline'
+    part.textContent = copy
+    return part
+  }
+  const first = makePart(firstCopy, 1, false)
+  const second = makePart(secondCopy, 2, true)
+  sourceEl.replaceChildren(first, doc.createTextNode(' '), second)
+
+  const parentSelector = selectorFor(sourceEl)
+  state.text[parentSelector] = sourceEl.innerHTML
+  const key = sizeKey(size.w, size.h)
+  const total = Math.max(2400, Number(timingForSize(key).duration) || 8000)
+  const handoff = Math.max(1200, Math.min(total - 900, Math.round(total * 0.55)))
+  const firstSelector = selectorFor(first)
+  const secondSelector = selectorFor(second)
+  const firstEntry = entryFor(firstSelector, true, 'breakpoint1')
+  const secondEntry = entryFor(secondSelector, true, 'breakpoint1')
+  Object.assign(firstEntry, { display: 'block', startMs: 0, endMs: handoff })
+  Object.assign(secondEntry, { display: 'block', startMs: handoff })
+  delete firstEntry.in
+  delete firstEntry.out
+  delete secondEntry.in
+  delete secondEntry.out
+  if (!state.quality) state.quality = cloneData(emptyState().quality)
+  state.quality.autoSplits = [...(state.quality.autoSplits || []).filter((item) => item.selector !== parentSelector), {
+    selector: parentSelector,
+    size: key,
+    handoffMs: handoff,
+  }]
+  return true
+}
+
+function autoSplitNarrowFromSurface(surface) {
+  if (!surface || !isNarrowHorizontalSize(surface.size) || state.quality?.autoSplitNarrow === false) return false
+  const doc = surface.frame?.contentDocument
+  const scene = sceneOf(doc)
+  if (!scene) return false
+  const viewport = { width: surface.size.w, height: surface.size.h }
+  const candidates = [...scene.children].filter((el) => {
+    if (!isTextEditable(el) || partsOf(el).length || el.querySelector('*')) return false
+    if (getComputedStyle(el).display === 'none') return false
+    const text = visibleTextFor(el)
+    const words = text.split(/\s+/).filter(Boolean)
+    if (words.length < 4 || text.length < 24) return false
+    const layerBox = el.getBoundingClientRect()
+    const contentBox = measuredTextRect(el)
+    const fontSize = parseFloat(getComputedStyle(el).fontSize) || 0
+    const overflows = contentBox && (contentBox.right > Math.min(layerBox.right, viewport.width) + 1
+      || contentBox.bottom > viewport.height + 1
+      || el.scrollWidth > el.clientWidth + 1
+      || el.scrollHeight > el.clientHeight + 1)
+    // The length threshold catches nowrap copy that has not overflowed yet in
+    // a preview because the source template gave it an overly generous box.
+    const narrowCapacity = viewport.width < 500 ? 24 : 48
+    return Boolean(overflows || text.length > narrowCapacity || fontSize < MIN_TEXT_FONT_SIZE_PX)
+  })
+  let changed = false
+  for (const el of candidates) changed = splitNarrowTextLayer(selectorFor(el), visibleTextFor(el), viewport) || changed
+  return changed
 }
 
 function isPart(el) {
@@ -591,9 +928,12 @@ async function copyTemplateToWeb(tpl, name) {
     if (!response.ok) throw new Error(`Could not copy ${source}`)
     const buffer = await response.arrayBuffer()
     const isText = /\.(html?|css|mjs|js|json|txt|csv)$/i.test(relative)
-    const content = isText
+    const rawContent = isText
       ? new TextDecoder().decode(buffer)
       : bufferToDataUrl(buffer, response.headers.get('content-type') || 'application/octet-stream')
+    const content = isText && /\.html?$/i.test(relative)
+      ? applyStateToHtml(rawContent, readStateFromHtml(rawContent) || emptyState(), relative.replace(/\.html?$/i, ''))
+      : rawContent
     await putWebFile(`${dir}/${relative}`, content, { bytes: buffer.byteLength })
   }
   await putWebProject(dir, { sourceBase: `/templates/${tpl.name}/`, template: tpl.name, label: tpl.label })
@@ -620,9 +960,9 @@ function hiddenCss() {
   return [...hidden].map((sel) => `${sel} { visibility: hidden !important; }\n`).join('')
 }
 
-function applyLiveCssToDocument(doc) {
+function applyLiveCssToDocument(doc, timelineKey = activeTimelineKey) {
   if (!doc) return
-  ensureLiveStyleTag(doc).textContent = buildCssBlock(state) + hiddenCss()
+  ensureLiveStyleTag(doc).textContent = buildCssBlock(stateForSize(state, timelineKey)) + hiddenCss()
 }
 
 function syncSurfaceAnimations(surface) {
@@ -649,12 +989,13 @@ function updateLiveCss() {
   const css = buildCssBlock(state)
   for (const surface of allSurfaces()) {
     applyContentOverrides(surface.frame.contentDocument)
-    applyLiveCssToDocument(surface.frame.contentDocument)
+    applyLiveCssToDocument(surface.frame.contentDocument, sizeKey(surface.size.w, surface.size.h))
   }
   exportOut.value = css || '/* no overrides yet — move a layer or give it an animation */'
 }
 
 function rebuildLive() {
+  invalidateQuality()
   syncMarkupToSurfaces()
   updateLiveCss()
   renderLayers()
@@ -677,8 +1018,42 @@ function entryFor(selector, create = false, bp = currentBp()) {
 // --- selection overlay ------------------------------------------------------
 
 /**
+ * Read only a layer's authored translation for the selection overlay. The
+ * editor deliberately ignores motion transforms, otherwise a slide/pop
+ * animation makes the handles jump or grow while the preview is playing. A
+ * static transform used for layout (for example `translateY(-50%)` on a
+ * vertically centred logo or CTA) still belongs in the box, though.
+ */
+function staticTransformOffset(el) {
+  const transform = getComputedStyle(el).transform
+  if (!transform || transform === 'none') return { x: 0, y: 0 }
+
+  const animations = el.getAnimations?.() || []
+  const hasMotionTransform = animations.some((animation) => {
+    const frames = animation.effect?.getKeyframes?.() || []
+    return frames.some((frame) => frame.transform != null && frame.transform !== 'none')
+  })
+  if (hasMotionTransform) return { x: 0, y: 0 }
+
+  const match = transform.match(/^matrix\(([^)]+)\)$/)
+  if (!match) return { x: 0, y: 0 }
+  const values = match[1].split(',').map(Number)
+  if (values.length !== 6 || values.some((value) => !Number.isFinite(value))) return { x: 0, y: 0 }
+  const [a, b, c, d, x, y] = values
+  // Rotations/scales are handled by the editor's own transform box. Only an
+  // identity matrix with translation is safe to add without changing its
+  // width/height semantics.
+  if (Math.abs(a - 1) > .001 || Math.abs(d - 1) > .001 || Math.abs(b) > .001 || Math.abs(c) > .001) {
+    return { x: 0, y: 0 }
+  }
+  return { x, y }
+}
+
+/**
  * The element's *layout* box — offset-based, so a rotation or a mid-flight
  * animation transform doesn't inflate it the way getBoundingClientRect would.
+ * Static layout translations are included so the box follows the visible
+ * artwork rather than the untransformed offset box.
  * Returned in both stage pixels (for the overlay) and percent of the scene
  * (the unit every override is written in).
  */
@@ -712,13 +1087,20 @@ function boxFor(el) {
   const topPx = sceneTop + y * scale
   const widthPx = w * scale
   const heightPx = h * scale
+  const transformOffset = staticTransformOffset(el)
+  const layoutLeftPx = leftPx
+  const layoutTopPx = topPx
+  const visualLeftPx = leftPx + transformOffset.x * scale
+  const visualTopPx = topPx + transformOffset.y * scale
   return {
-    leftPx,
-    topPx,
+    leftPx: visualLeftPx,
+    topPx: visualTopPx,
     widthPx,
     heightPx,
-    visualLeftPx: (frameRect.left - stageRect.left) + (sceneRect.left + x) * visualScale,
-    visualTopPx: (frameRect.top - stageRect.top) + (sceneRect.top + y) * visualScale,
+    layoutLeftPx,
+    layoutTopPx,
+    visualLeftPx: (frameRect.left - stageRect.left) + (sceneRect.left + x + transformOffset.x) * visualScale,
+    visualTopPx: (frameRect.top - stageRect.top) + (sceneRect.top + y + transformOffset.y) * visualScale,
     visualWidthPx: w * visualScale,
     visualHeightPx: h * visualScale,
     leftPct: (x / sceneRect.width) * 100,
@@ -796,8 +1178,8 @@ function startTransform(e, handle) {
   const parentScale = b.parentScale || 1
   const sceneLeft = (frameRect.left - stageRect.left) / parentScale + b.sceneRect.left * scale
   const sceneTop = (frameRect.top - stageRect.top) / parentScale + b.sceneRect.top * scale
-  const x0 = (b.leftPx - sceneLeft) / scale
-  const y0 = (b.topPx - sceneTop) / scale
+  const x0 = (b.layoutLeftPx - sceneLeft) / scale
+  const y0 = (b.layoutTopPx - sceneTop) / scale
   const w0 = b.widthPx / scale
   const h0 = b.heightPx / scale
   const cx = x0 + w0 / 2
@@ -901,6 +1283,8 @@ function clearSelection() {
   if (selBox) { selBox.remove(); selBox = null }
   selPanel.style.display = 'none'
   selEmpty.style.display = 'block'
+  if ($('font-size-row')) $('font-size-row').style.display = 'none'
+  if ($('font-size-hint')) $('font-size-hint').style.display = 'none'
 }
 
 function pointInSurface(e, surface = editSurface) {
@@ -1583,6 +1967,10 @@ function loadFieldsForSelection() {
   $('p-width').value = round(existing.width ?? box.widthPct)
   $('p-height').value = round(existing.height ?? box.heightPct)
   $('p-rotate').value = round(existing.rotate ?? 0)
+  const textEditable = isTextEditable(selectedEl)
+  if ($('font-size-row')) $('font-size-row').style.display = textEditable ? 'flex' : 'none'
+  if ($('font-size-hint')) $('font-size-hint').style.display = textEditable ? 'block' : 'none'
+  if (textEditable) $('p-font-size').value = Math.max(12, Math.round(fontSizeForSelection(existing)))
   const fallbackDelay = { in: 0, out: Math.max(0, timelineDuration() - 600), amb: 600 }
   const fallbackDuration = { in: 600, out: 400, amb: 4000 }
   for (const slot of ['in', 'out', 'amb']) {
@@ -1609,6 +1997,20 @@ on($('img-src'), 'change', (e) => {
   state.images[selectedSelector] = val
   selectedEl.src = val
 })
+
+function setSelectedFontSize(value) {
+  if (!selectedEl || !isTextEditable(selectedEl)) return
+  const n = Math.max(12, Number(value) || 12)
+  const entry = entryFor(selectedSelector, true)
+  entry.fontSizeBySize = entry.fontSizeBySize || {}
+  entry.fontSizeBySize[currentFormatKey()] = n
+  $('p-font-size').value = n
+  rebuildLive()
+  requestAnimationFrame(syncSelectionOutline)
+}
+
+on($('p-font-size'), 'input', (e) => setSelectedFontSize(e.target.value))
+on($('p-font-size'), 'change', (e) => setSelectedFontSize(e.target.value))
 
 // --- layers -----------------------------------------------------------------
 
@@ -1800,6 +2202,22 @@ function timelineDuration() {
 // what the duration field said last, so a change can be read as a rescale
 let lastDuration = 8000
 
+function setTimingMode(shared) {
+  ensureTimelineModel()
+  rememberActiveTimeline()
+  state.timelineMode = shared ? 'shared' : 'per-size'
+  if (shared) {
+    for (const size of projectSizes()) state.timelineBySize[sizeKey(size.w, size.h)] = cloneData(state.timeline)
+  } else if (activeTimelineKey && !state.timelineBySize[activeTimelineKey]) {
+    state.timelineBySize[activeTimelineKey] = cloneData(state.timeline)
+  }
+  const timingScope = $('tl-scope')
+  if (timingScope) timingScope.textContent = shared ? 'Shared across formats' : 'Per format'
+  rebuildLive()
+}
+
+on($('tl-shared'), 'change', (e) => setTimingMode(e.target.checked))
+
 /**
  * Changing the total length compresses (or stretches) the whole storyboard to
  * fit it: every delay, both ends of every clip and the loop mark move in
@@ -1834,6 +2252,7 @@ on($('tl-duration'), 'change', () => {
   state.timeline.duration = next
   lastDuration = next
   if (factor !== 1) rescaleTimeline(factor)
+  rememberActiveTimeline()
   syncLoopUi()
   rebuildLive()
 })
@@ -1852,10 +2271,6 @@ const ZOOM_MAX = 16
  */
 const TAIL_MS = 250
 
-/** The same dead air before zero, so a clip that starts at 0ms still has an
- *  edge you can grab without fighting the panel border. */
-const LEAD_MS = 250
-
 /** Google's rule: an ad's motion has to stop inside 30 seconds. */
 const MOTION_CAP_MS = 30000
 
@@ -1864,9 +2279,9 @@ function viewDuration() {
   return timelineDuration() + TAIL_MS
 }
 
-/** Everything the track area draws, dead air at both ends included. */
+/** Everything the track area draws: the authored timeline plus a small tail. */
 function viewSpan() {
-  return LEAD_MS + timelineDuration() + TAIL_MS
+  return timelineDuration() + TAIL_MS
 }
 
 /** Pixel width of the full timeline at the current zoom. One pixel is left on
@@ -1877,19 +2292,17 @@ function contentWidth() {
 }
 
 function msToPx(ms) {
-  return ((ms + LEAD_MS) / viewSpan()) * contentWidth()
+  return (ms / viewSpan()) * contentWidth()
 }
 
-/** A pixel *distance* for a duration — no lead offset, mirrors pxToMsDelta.
- *  msToPx is for absolute timeline positions; using it for a width or a
- *  relative offset double-counts LEAD_MS as extra, unexplained space. */
+/** A pixel *distance* for a duration, mirroring pxToMsDelta. */
 function msToPxDelta(ms) {
   return (ms / viewSpan()) * contentWidth()
 }
 
 /** A pixel position on the track area, as a time on the timeline. */
 function pxToMs(px) {
-  return (px / contentWidth()) * viewSpan() - LEAD_MS
+  return (px / contentWidth()) * viewSpan()
 }
 
 /** A pixel *distance*, as a duration — no lead offset, or every drag would
@@ -2098,12 +2511,6 @@ function renderTimeline() {
   // the shaded tail: anything drawn into it is past the end of the ad, so a
   // bar that reaches the edge is on screen when the loop restarts
   const deadHeight = Math.max(tracks.scrollHeight, tracks.clientHeight)
-  const lead = document.createElement('div')
-  lead.className = 'tl-tail lead'
-  lead.style.left = '0'
-  lead.style.width = msToPx(0) + 'px'
-  lead.style.height = deadHeight + 'px'
-  tracks.appendChild(lead)
   const tail = document.createElement('div')
   tail.className = 'tl-tail'
   tail.style.left = msToPx(timelineDuration()) + 'px'
@@ -2517,12 +2924,14 @@ on($('tl-loop'), 'click', () => {
   // ad that has already played itself in, which is what you want repeating
   state.timeline.loopEnd = loopEndMs() ? 0 : Math.max(500, Math.round(timelineDuration() * 0.6))
   state.timeline.loops = parseInt($('tl-loop-count').value, 10) || 0
+  rememberActiveTimeline()
   syncLoopUi()
   rebuildLive()
 })
 
 on($('tl-loop-count'), 'change', () => {
   state.timeline.loops = parseInt($('tl-loop-count').value, 10) || 0
+  rememberActiveTimeline()
   syncLoopUi()
   rebuildLive()
 })
@@ -2532,6 +2941,7 @@ on(loopMark, 'pointerdown', (e) => {
   const move = (ev) => {
     const ms = pxToMs(ev.clientX - tracks.getBoundingClientRect().left + tracks.scrollLeft)
     state.timeline.loopEnd = Math.max(500, Math.min(timelineDuration(), snap(ms)))
+    rememberActiveTimeline()
     positionPlayhead()
     renderTimeline()
     updateLiveCss()
@@ -2553,7 +2963,18 @@ on(tracks, 'scroll', () => {
 })
 on($('tl-zoom-in'), 'click', () => setZoom(zoom * 1.5))
 on($('tl-zoom-out'), 'click', () => setZoom(zoom / 1.5))
-on($('tl-zoom-fit'), 'click', () => setZoom(1))
+function fitTimeline() {
+  // setZoom() preserves the point under the cursor for normal zooming. Fit is
+  // different: it must also clear any old horizontal scroll, even when the
+  // zoom factor is already 1.
+  zoom = 1
+  renderTimeline()
+  tracks.scrollLeft = 0
+  syncRulerScroll()
+  positionPlayhead()
+}
+
+on($('tl-zoom-fit'), 'click', fitTimeline)
 on(window, 'resize', fitBoardLayout)
 // ctrl/cmd + wheel over the tracks zooms, like every other timeline
 on(tracks, 'wheel', (e) => {
@@ -3248,12 +3669,17 @@ function neutralizeReducedMotion(doc) {
 on(frame, 'load', async () => {
   const doc = editDoc()
   neutralizeReducedMotion(doc)
+  const declared = (doc.querySelector('meta[name="ad.size"]')?.content || '').match(/width=(\d+),height=(\d+)/)
+  const next = pendingDims || (declared ? { w: +declared[1], h: +declared[2] } : currentDims())
+  pendingDims = null
   if (restoreHmrState) restoreHmrState = false
   else {
     const incoming = readStateFromHtml(doc.documentElement.outerHTML) || emptyState()
     state = pendingState || incoming
     pendingState = null
   }
+  ensureTimelineModel()
+  selectTimelineForSize(sizeKey(next.w, next.h))
   hidden.clear()
   addedCount = 0
   lastGeneratedRelSrc = null
@@ -3266,15 +3692,21 @@ on(frame, 'load', async () => {
     state.timeline.loops = state.timeline.loops || 3
   }
   $('tl-loop-count').value = String(state.timeline?.loops ?? 0)
+  const sharedTiming = $('tl-shared')
+  if (sharedTiming) sharedTiming.checked = state.timelineMode !== 'per-size'
+  const timingScope = $('tl-scope')
+  if (timingScope) timingScope.textContent = state.timelineMode === 'per-size' ? 'Per format' : 'Shared across formats'
   syncLoopUi()
   await refreshSizeFiles()
   if (disposed) return
-  const declared = (doc.querySelector('meta[name="ad.size"]')?.content || '').match(/width=(\d+),height=(\d+)/)
-  const next = pendingDims || (declared ? { w: +declared[1], h: +declared[2] } : currentDims())
-  pendingDims = null
   setDims(next.w, next.h)
   applyContentOverrides()
+  const autoSplit = autoSplitNarrowFromSurface(mainSurface)
   rebuildLive()
+  if (autoSplit) {
+    saveStatus.textContent = 'Split long strip copy into two readable scenes; the second scene is the final stop frame.'
+    saveStatus.className = 'ok'
+  }
   suggestGenOut()
   refreshAssets()
   refreshBudget()
@@ -3401,46 +3833,23 @@ on($('shot-btn'), 'click', async () => {
 
 on($('validate-btn'), 'click', async () => {
   if (WEB_MODE) {
-    saveStatus.textContent = 'Validation needs the local Node bridge so every size can be rendered.'
-    saveStatus.className = 'bad'
+    await runQualityCheck()
     return
   }
-  if (!await saveToDisk()) return
-  saveStatus.textContent = 'Checking every size for text collisions and cropping…'
-  saveStatus.className = ''
-  try {
-    const res = await fetch('/api/validate?dir=' + encodeURIComponent(adDir()))
-    const json = await res.json()
-    if (!json.ok) throw new Error(json.error || 'validation failed')
-    const summary = json.summary || {}
-    if (json.pass) {
-      saveStatus.textContent = 'Validation passed — ' + summary.sizeCount + ' sizes checked; no overlapping or cropped text.'
-      saveStatus.className = 'ok'
-      return
-    }
-    const details = (json.issues || []).slice(0, 3).map((issue) => {
-      const size = issue.width && issue.height ? issue.width + '×' + issue.height : 'size'
-      if (issue.type === 'text-overlap') return size + ': text overlap'
-      if (issue.type === 'text-cropped') return size + ': text cropped (' + (issue.sides || []).join(', ') + ')'
-      return size + ': ' + (issue.message || issue.type)
-    })
-    saveStatus.textContent = 'Validation failed — ' + details.join('; ') + ((json.issues || []).length > 3 ? '…' : '')
-    saveStatus.className = 'bad'
-  } catch (err) {
-    saveStatus.textContent = 'Validation failed: ' + err.message
-    saveStatus.className = 'bad'
-  }
+  if (!await saveToDisk({ checkQuality: false })) return
+  await runQualityCheck()
 })
 
 // --- save / export ----------------------------------------------------------
 
-function serializedHtml(doc) {
+function serializedHtml(doc, timelineKey = activeTimelineKey) {
   const clone = doc.documentElement.cloneNode(true)
   clone.querySelector('#editor-live')?.remove()
   clone.querySelector('#ob-web-base')?.remove()
   clone.querySelectorAll('[contenteditable]').forEach((n) => n.removeAttribute('contenteditable'))
   state.timeline.duration = timelineDuration()
-  return applyStateToHtml('<!doctype html>\n' + clone.outerHTML, state)
+  rememberActiveTimeline()
+  return applyStateToHtml('<!doctype html>\n' + clone.outerHTML, state, timelineKey)
 }
 
 async function postSave(path, content) {
@@ -3468,7 +3877,7 @@ async function retireLegacyCssBlock(doc, adPath) {
   await postSave(cssPath, css.split(CSS_MARKER)[0].replace(/\s+$/, '') + '\n')
 }
 
-async function saveToDisk() {
+async function saveToDisk({ checkQuality = true } = {}) {
   const doc = frame.contentDocument
   if (!doc) return false
   saveStatus.textContent = 'Saving…'
@@ -3478,7 +3887,8 @@ async function saveToDisk() {
     if (adPath.startsWith('/templates/')) {
       throw new Error('this is a starter template — click "Use template" to make an editable copy first')
     }
-    const r1 = await postSave(adPath, serializedHtml(doc))
+    if (autoSplitNarrowFromSurface(mainSurface)) rebuildLive()
+    const r1 = await postSave(adPath, serializedHtml(doc, activeTimelineKey))
     if (!r1.ok) throw new Error(r1.error || 'save failed')
     await retireLegacyCssBlock(doc, adPath)
 
@@ -3487,7 +3897,7 @@ async function saveToDisk() {
       const siblings = await siblingHtmlPaths(adPath)
       for (const sib of siblings) {
         const sibHtml = await readAppText(sib)
-        const r = await postSave(sib, applyStateToHtml(sibHtml, state))
+        const r = await postSave(sib, applyStateToHtml(sibHtml, state, sizeKeyFromPath(sib)))
         if (!r.ok) throw new Error(`${sib}: ${r.error}`)
       }
       note = ` (+${siblings.length} sibling size${siblings.length === 1 ? '' : 's'})`
@@ -3495,6 +3905,7 @@ async function saveToDisk() {
     saveStatus.textContent = WEB_MODE ? 'Saved in this browser' + note : 'Saved ' + adPath + note
     saveStatus.className = 'ok'
     refreshBudget()
+    if (checkQuality && !WEB_MODE) await runQualityCheck({ quiet: true })
     return true
   } catch (err) {
     saveStatus.textContent = 'Save failed: ' + err.message
@@ -3658,9 +4069,17 @@ function downloadBlob(filename, content, type) {
   setTimeout(() => URL.revokeObjectURL(url), 2000)
 }
 
-on($('download-html-btn'), 'click', () => {
+on($('download-html-btn'), 'click', async () => {
   const doc = frame.contentDocument
   if (!doc) return
+  if (!WEB_MODE) {
+    if (!await saveToDisk()) return
+    if (!lastQuality?.pass) {
+      saveStatus.textContent = 'HTML download blocked until the quality check passes.'
+      saveStatus.className = 'bad'
+      return
+    }
+  }
   downloadBlob(adPathInput.value.trim().split('/').pop() || 'ad.html', serializedHtml(doc), 'text/html')
 })
 
@@ -3671,6 +4090,11 @@ on($('export-zip-btn'), 'click', async () => {
     return
   }
   if (!await saveToDisk()) return
+  if (!lastQuality?.pass) {
+    saveStatus.textContent = 'Ad zip blocked until the quality check passes for every size and the final stop frame.'
+    saveStatus.className = 'bad'
+    return
+  }
   await refreshBudget()
   if (lastBudget && !lastBudget.pass) {
     const over = ((lastBudget.total - lastBudget.limit) / 1024).toFixed(1)
@@ -3806,6 +4230,8 @@ activeEngineDispose = () => {
       state,
       canvas,
       visibleBoards: [...visibleBoards],
+      boardSort,
+      boardGap,
       activePath: adPathInput.value.trim(),
     }
   } catch {}

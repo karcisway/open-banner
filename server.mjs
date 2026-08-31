@@ -12,7 +12,7 @@ import path from 'node:path'
 import { createServer } from 'node:http'
 import {
   repoRoot, resolveSafe, toRepoPath, saveFile, budgetReport, buildAdZip,
-  generateImage, screenshot, validateAd, listAds, listAssets, listTemplates, createAdFromTemplate, DEFAULT_BUDGET,
+  generateImage, screenshot, validateAd, preflightAd, listAds, listAssets, listTemplates, createAdFromTemplate, DEFAULT_BUDGET,
 } from './lib.mjs'
 import { presetsFor } from './src/lib/animations.mjs'
 
@@ -148,7 +148,31 @@ async function handleValidate(res, url) {
     const dir = resolveSafe(url.searchParams.get('dir') || '')
     const delayMs = Math.max(0, Number(url.searchParams.get('delayMs')) || 100)
     const tolerance = Math.max(0, Number(url.searchParams.get('tolerance')) || 1)
+    const minFontSize = Math.max(1, Number(url.searchParams.get('minFontSize')) || 10)
+    const minLineHeight = Math.max(1, Number(url.searchParams.get('minLineHeight')) || 8)
+    const motionSampleStepMs = Math.max(50, Number(url.searchParams.get('motionSampleStepMs')) || 250)
+    const requestedRandomSamples = Number(url.searchParams.get('randomMotionSamples'))
+    const randomMotionSamples = Number.isFinite(requestedRandomSamples) ? Math.max(0, Math.round(requestedRandomSamples)) : 5
     sendJson(res, 200, { ok: true, ...await validateAd(dir, {
+      delayMs,
+      tolerance,
+      minFontSize,
+      minLineHeight,
+      motionSampleStepMs,
+      randomMotionSamples,
+      baseUrl: 'http://localhost:' + port,
+    }) })
+  } catch (err) {
+    sendJson(res, 400, { ok: false, error: String(err.message || err) })
+  }
+}
+
+async function handlePreflight(res, url) {
+  try {
+    const dir = resolveSafe(url.searchParams.get('dir') || '')
+    const delayMs = Math.max(0, Number(url.searchParams.get('delayMs')) || 100)
+    const tolerance = Math.max(0, Number(url.searchParams.get('tolerance')) || 1)
+    sendJson(res, 200, { ok: true, ...await preflightAd(dir, {
       delayMs,
       tolerance,
       baseUrl: 'http://localhost:' + port,
@@ -174,6 +198,8 @@ async function handleExportZip(res, url) {
   try { dir = resolveSafe(url.searchParams.get('dir') || '') } catch { return send(res, 400, 'invalid dir') }
   const usedOnly = url.searchParams.get('all') !== '1'
   try {
+    const quality = await validateAd(dir, { baseUrl: 'http://localhost:' + port })
+    if (!quality.pass) return sendJson(res, 422, { ok: false, reason: 'quality check failed', quality })
     const { zip } = await buildAdZip(dir, { usedOnly })
     send(res, 200, zip, {
       'content-type': 'application/zip',
@@ -234,6 +260,7 @@ const server = createServer(async (req, res) => {
         case '/api/events': return handleEvents(req, res)
         case '/api/budget': return await handleBudget(res, url)
         case '/api/assets': return await handleAssets(res, url)
+        case '/api/preflight': return await handlePreflight(res, url)
         case '/api/validate': return await handleValidate(res, url)
         case '/api/ads': return sendJson(res, 200, { ok: true, ads: await listAds() })
         case '/api/templates': return sendJson(res, 200, { ok: true, templates: await listTemplates() })

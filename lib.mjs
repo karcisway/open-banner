@@ -8,6 +8,14 @@ import { spawn } from 'node:child_process'
 import path from 'node:path'
 import os from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { applyStateToHtml, emptyState, readStateFromHtml } from './src/lib/emit.mjs'
+import {
+  MIN_TEXT_GAP_PX,
+  MOTION_SAMPLE_STEP_MS,
+  RANDOM_MOTION_SAMPLE_COUNT,
+  analyzePreflightCollisions,
+  textFrameMarginForSize,
+} from './src/lib/quality.mjs'
 
 export const here = path.dirname(fileURLToPath(import.meta.url))
 export const repoRoot = path.resolve(here)
@@ -388,137 +396,399 @@ async function adSizeFiles(dir) {
   return out.sort((a, b) => a.path.localeCompare(b.path))
 }
 
-const validationExpression = [
-  "(async () => {",
-  "  if (document.fonts?.ready) await document.fonts.ready",
-  "  const settleStyle = document.createElement(\"style\")",
-  "  settleStyle.textContent = \"*, *::before, *::after { animation: none !important; transition: none !important; }\"",
-  "  document.head.appendChild(settleStyle)",
-  "  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))",
-  "",
-  "  const scene = document.querySelector(\".scene\") || document.body",
-  "  const viewport = { left: 0, top: 0, right: innerWidth, bottom: innerHeight }",
-  "  const tolerance = Number(window.__openBannerValidationTolerance || 1)",
-  "",
-  "  const visible = (el) => {",
-  "    let node = el",
-  "    while (node && node !== document.documentElement) {",
-  "      const style = getComputedStyle(node)",
-  "      if (style.display === \"none\" || style.visibility === \"hidden\" || Number.parseFloat(style.opacity || \"1\") < 0.01) return false",
-  "      node = node.parentElement",
-  "    }",
-  "    const rect = el.getBoundingClientRect()",
-  "    return rect.width > 0.5 && rect.height > 0.5",
-  "  }",
-  "",
-  "  const textRects = (el) => {",
-  "    const rects = []",
-  "    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)",
-  "    let node = walker.nextNode()",
-  "    while (node) {",
-  "      if (node.nodeValue.trim() && visible(node.parentElement)) {",
-  "        const range = document.createRange()",
-  "        range.selectNodeContents(node)",
-  "        for (const rect of range.getClientRects()) {",
-  "          if (rect.width > 0.5 && rect.height > 0.5) rects.push({ left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height })",
-  "        }",
-  "        range.detach()",
-  "      }",
-  "      node = walker.nextNode()",
-  "    }",
-  "    return rects",
-  "  }",
-  "",
-  "  const selectorFor = (el) => {",
-  "    const index = [...scene.children].indexOf(el) + 1",
-  "    const classes = [...el.classList].filter(Boolean).map((name) => \".\" + name).join(\"\")",
-  "    return \".scene > \" + el.tagName.toLowerCase() + classes + \":nth-child(\" + index + \")\"",
-  "  }",
-  "",
-  "  const clipRectsFor = (el) => {",
-  "    const clips = [viewport]",
-  "    let node = el.parentElement",
-  "    while (node) {",
-  "      const style = getComputedStyle(node)",
-  "      if ([\"hidden\", \"clip\", \"scroll\", \"auto\"].includes(style.overflowX) || [\"hidden\", \"clip\", \"scroll\", \"auto\"].includes(style.overflowY)) {",
-  "        const rect = node.getBoundingClientRect()",
-  "        clips.push({ left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom })",
-  "      }",
-  "      node = node.parentElement",
-  "    }",
-  "    return clips",
-  "  }",
-  "",
-  "  const cropFor = (layer) => {",
-  "    for (const rect of layer.rects) {",
-  "      for (const clip of clipRectsFor(layer.el)) {",
-  "        const sides = []",
-  "        if (rect.left < clip.left - tolerance) sides.push(\"left\")",
-  "        if (rect.top < clip.top - tolerance) sides.push(\"top\")",
-  "        if (rect.right > clip.right + tolerance) sides.push(\"right\")",
-  "        if (rect.bottom > clip.bottom + tolerance) sides.push(\"bottom\")",
-  "        if (sides.length) return { sides, rect, clip }",
-  "      }",
-  "    }",
-  "    const style = getComputedStyle(layer.el)",
-  "    const clippedOverflow = [\"hidden\", \"clip\", \"scroll\", \"auto\"].includes(style.overflowX) || [\"hidden\", \"clip\", \"scroll\", \"auto\"].includes(style.overflowY)",
-  "    if (clippedOverflow && (layer.el.scrollWidth > layer.el.clientWidth + tolerance || layer.el.scrollHeight > layer.el.clientHeight + tolerance)) {",
-  "      return { sides: [ ...(layer.el.scrollWidth > layer.el.clientWidth + tolerance ? [\"right\"] : []), ...(layer.el.scrollHeight > layer.el.clientHeight + tolerance ? [\"bottom\"] : []) ], rect: layer.el.getBoundingClientRect(), clip: layer.el.getBoundingClientRect() }",
-  "    }",
-  "    return null",
-  "  }",
-  "",
-  "  const overlapFor = (left, right) => {",
-  "    for (const a of left.rects) for (const b of right.rects) {",
-  "      const box = { left: Math.max(a.left, b.left), top: Math.max(a.top, b.top), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) }",
-  "      box.width = box.right - box.left",
-  "      box.height = box.bottom - box.top",
-  "      if (box.width > tolerance && box.height > tolerance) return box",
-  "    }",
-  "    return null",
-  "  }",
-  "",
-  "  const round = (value) => Math.round(value * 100) / 100",
-  "  const rectData = (rect) => rect ? { x: round(rect.left), y: round(rect.top), w: round(Number.isFinite(rect.width) ? rect.width : rect.right - rect.left), h: round(Number.isFinite(rect.height) ? rect.height : rect.bottom - rect.top), right: round(rect.right), bottom: round(rect.bottom) } : null",
-  "  const unionRect = (rects) => rects.length ? rects.reduce((out, rect) => ({ left: Math.min(out.left, rect.left), top: Math.min(out.top, rect.top), right: Math.max(out.right, rect.right), bottom: Math.max(out.bottom, rect.bottom) }), { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity }) : null",
-  "  const visibleText = (root) => {",
-  "    const collect = (node) => {",
-  "      if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || \"\"",
-  "      if (node.nodeType !== Node.ELEMENT_NODE) return \"\"",
-  "      if (node.tagName === \"BR\") return \"\\n\"",
-  "      if (node !== root && !visible(node)) return \"\"",
-  "      return [...node.childNodes].map(collect).join(\"\")",
-  "    }",
-  "    return collect(root)",
-  "  }",
-  "  const layers = [...scene.children].map((el) => {",
-  "    const isVisible = visible(el)",
-  "    const rects = isVisible ? textRects(el) : []",
-  "    const contentRect = unionRect(rects)",
-  "    const tag = el.tagName.toLowerCase()",
-  "    const style = getComputedStyle(el)",
-  "    const zIndex = style.zIndex === \"auto\" ? null : Number(style.zIndex)",
-  "    const layerText = isVisible ? visibleText(el) : (el.textContent || \"\")",
-  "    const box = rectData(el.getBoundingClientRect())",
-  "    return { el, rects, selector: selectorFor(el), tag, type: rects.length ? \"text\" : tag === \"img\" ? \"image\" : tag === \"video\" ? \"video\" : \"layer\", visible: isVisible, zIndex: Number.isFinite(zIndex) ? zIndex : null, text: layerText.replace(/\\s+/g, \" \").trim().slice(0, 140), x: box.x, y: box.y, w: box.w, h: box.h, box, contentBox: rectData(contentRect) }",
-  "  })",
-  "  const textLayers = layers.filter((layer) => layer.visible && layer.rects.length)",
-  "",
-  "  const issues = []",
-  "  for (let i = 0; i < textLayers.length; i++) {",
-  "    const cropped = cropFor(textLayers[i])",
-  "    if (cropped) issues.push({ type: \"text-cropped\", selector: textLayers[i].selector, text: textLayers[i].text, sides: cropped.sides, box: textLayers[i].box, contentBox: textLayers[i].contentBox })",
-  "    for (let j = i + 1; j < textLayers.length; j++) {",
-  "      const overlap = overlapFor(textLayers[i], textLayers[j])",
-  "      if (overlap) issues.push({ type: \"text-overlap\", selector: textLayers[i].selector, otherSelector: textLayers[j].selector, text: textLayers[i].text, otherText: textLayers[j].text, overlap })",
-  "    }",
-  "  }",
-  "",
-  "  return { width: innerWidth, height: innerHeight, coordinateSpace: \"ad-viewport-css-px\", viewport: { x: 0, y: 0, w: innerWidth, h: innerHeight }, layers: layers.map(({ el, rects, ...layer }) => layer), issues, pass: issues.length === 0 }",
-  "})()",
-].join("\n")
+async function validationExpression() {
+  if (document.fonts?.ready) await document.fonts.ready
+  const settleStyle = document.createElement("style")
+  settleStyle.textContent = "*, *::before, *::after { animation: none !important; transition: none !important; }"
+  document.head.appendChild(settleStyle)
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
 
-async function validateSize({ url, width, height, delayMs = 100, tolerance = 1 }) {
+  const scene = document.querySelector(".scene") || document.body
+  const viewport = { left: 0, top: 0, right: innerWidth, bottom: innerHeight }
+  const tolerance = Number(window.__openBannerValidationTolerance || 1)
+  const minimumFontSize = Number(window.__openBannerMinimumTextSize || 10)
+  const minimumLineHeight = Number(window.__openBannerMinimumLineHeight || 8)
+  const minimumTextGap = Number(window.__openBannerMinimumTextGap || 4)
+  const minimumTextFrameMargin = Number(window.__openBannerMinimumTextFrameMargin || 5)
+  const motionSampleStep = Math.max(50, Number(window.__openBannerMotionSampleStep || 250))
+  const randomMotionSamples = Math.max(0, Math.round(Number(window.__openBannerRandomMotionSamples || 5)))
+  const state = (() => { try { return JSON.parse(document.getElementById("open-banner-state")?.textContent || "{}") } catch { return {} } })()
+  const activeBreakpoint = innerHeight <= 100 ? "breakpoint1" : innerWidth / Math.max(1, innerHeight) <= .6 ? "breakpoint2" : "default"
+  const sizeTimeline = state.timelineMode === "per-size" ? { ...(state.timeline || {}), ...(state.timelineBySize?.[innerWidth + "x" + innerHeight] || {}) } : (state.timeline || {})
+  const timelineDuration = Math.max(1, Number(sizeTimeline.duration) || 8000)
+  const stateSelectorFor = (el) => {
+    if (!el || el === scene) return ".scene"
+    const parts = []
+    let node = el
+    while (node && node !== scene) {
+      const parent = node.parentElement
+      if (!parent) break
+      const index = [...parent.children].indexOf(node) + 1
+      const firstClass = [...node.classList].find(Boolean)
+      parts.unshift(node.tagName.toLowerCase() + (firstClass ? "." + firstClass : "") + ":nth-child(" + index + ")")
+      node = parent
+    }
+    return ".scene > " + parts.join(" > " )
+  }
+  const timingFor = (el) => {
+    const entry = state.overrides?.[activeBreakpoint]?.[stateSelectorFor(el)] || {}
+    const startMs = Math.max(0, Math.min(timelineDuration - 1, Number(entry.startMs) || 0))
+    const rawEnd = Number(entry.endMs)
+    const endMs = Math.max(startMs + 1, Math.min(timelineDuration, Number.isFinite(rawEnd) ? rawEnd : timelineDuration))
+    return { startMs, endMs }
+  }
+
+  const visible = (el) => {
+    let node = el
+    while (node && node !== document.documentElement) {
+      const style = getComputedStyle(node)
+      if (style.display === "none" || style.visibility === "hidden" || Number.parseFloat(style.opacity || "1") < 0.01) return false
+      node = node.parentElement
+    }
+    const rect = el.getBoundingClientRect()
+    return rect.width > 0.5 && rect.height > 0.5
+  }
+
+  const isAriaHidden = (el) => Boolean(el?.closest?.("[aria-hidden=\"true\"]"))
+  let animatingLayers = new Set()
+  let animatingTargets = new Set()
+  const plainRect = (rect) => rect ? { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height } : null
+  const textNodes = (el) => {
+    const nodes = []
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+    let node = walker.nextNode()
+    while (node) {
+      if (node.nodeValue.trim() && visible(node.parentElement) && !isAriaHidden(node.parentElement)) nodes.push(node)
+      node = walker.nextNode()
+    }
+    return nodes
+  }
+  const textRects = (el) => {
+    const rects = []
+    for (const node of textNodes(el)) {
+      const range = document.createRange()
+      range.selectNodeContents(node)
+      for (const rect of range.getClientRects()) {
+        if (rect.width > 0.5 && rect.height > 0.5) rects.push({ left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height })
+      }
+      range.detach()
+    }
+    return rects
+  }
+  const textMetrics = (el) => {
+    const fontSizes = [], lineHeights = []
+    for (const node of textNodes(el)) {
+      const style = getComputedStyle(node.parentElement)
+      const fontSize = Number.parseFloat(style.fontSize)
+      if (Number.isFinite(fontSize)) fontSizes.push(fontSize)
+      const range = document.createRange()
+      range.selectNodeContents(node)
+      for (const rect of range.getClientRects()) if (rect.height > 0.5) lineHeights.push(rect.height)
+      range.detach()
+    }
+    return { minFontSize: fontSizes.length ? Math.min(...fontSizes) : null, minLineHeight: lineHeights.length ? Math.min(...lineHeights) : null }
+  }
+
+  const selectorForElement = (el) => {
+    if (!el || el === scene) return ".scene"
+    const parts = []
+    let node = el
+    while (node && node !== scene) {
+      const parent = node.parentElement
+      if (!parent) break
+      const index = [...parent.children].indexOf(node) + 1
+      const classes = [...node.classList].filter(Boolean).map((name) => "." + name).join("")
+      parts.unshift(node.tagName.toLowerCase() + classes + ":nth-child(" + index + ")")
+      node = parent
+    }
+    return ".scene > " + parts.join(" > ")
+  }
+  const selectorFor = (el) => selectorForElement(el)
+  const fragmentsFor = (el, layerSelector) => {
+    const grouped = new Map()
+    for (const node of textNodes(el)) {
+      const owner = node.parentElement
+      const selector = selectorForElement(owner)
+      const ownerStyle = getComputedStyle(owner)
+      const independent = owner !== el && (["absolute", "fixed", "sticky"].includes(ownerStyle.position) || ownerStyle.transform !== "none" || owner.getAnimations().length > 0)
+      if (!grouped.has(selector)) grouped.set(selector, { el: owner, rects: [], selector, layerSelector, independent, text: "" })
+      const fragment = grouped.get(selector)
+      fragment.text += " " + node.nodeValue.trim()
+      const range = document.createRange()
+      range.selectNodeContents(node)
+      for (const rect of range.getClientRects()) {
+        if (rect.width > 0.5 && rect.height > 0.5) fragment.rects.push({ left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height })
+      }
+      range.detach()
+    }
+    return [...grouped.values()].filter((fragment) => fragment.rects.length).map((fragment) => ({ ...fragment, layerRect: plainRect(el.getBoundingClientRect()), timing: timingFor(el), animating: animatingLayers.has(el) || animatingTargets.has(fragment.el), text: fragment.text.trim().slice(0, 140) }))
+  }
+
+  const clipRectsFor = (el) => {
+    const clips = [viewport]
+    let node = el.parentElement
+    while (node) {
+      const style = getComputedStyle(node)
+      if (["hidden", "clip", "scroll", "auto"].includes(style.overflowX) || ["hidden", "clip", "scroll", "auto"].includes(style.overflowY)) {
+        const rect = node.getBoundingClientRect()
+        clips.push({ left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom })
+      }
+      node = node.parentElement
+    }
+    return clips
+  }
+
+  const cropFor = (layer) => {
+    for (const rect of layer.rects) {
+      for (const clip of clipRectsFor(layer.el)) {
+        const sides = []
+        if (rect.left < clip.left - tolerance) sides.push("left")
+        if (rect.top < clip.top - tolerance) sides.push("top")
+        if (rect.right > clip.right + tolerance) sides.push("right")
+        if (rect.bottom > clip.bottom + tolerance) sides.push("bottom")
+        if (sides.length) return { sides, rect, clip }
+      }
+    }
+    const style = getComputedStyle(layer.el)
+    const clippedOverflow = ["hidden", "clip", "scroll", "auto"].includes(style.overflowX) || ["hidden", "clip", "scroll", "auto"].includes(style.overflowY)
+    if (clippedOverflow && (layer.el.scrollWidth > layer.el.clientWidth + tolerance || layer.el.scrollHeight > layer.el.clientHeight + tolerance)) {
+      return { sides: [ ...(layer.el.scrollWidth > layer.el.clientWidth + tolerance ? ["right"] : []), ...(layer.el.scrollHeight > layer.el.clientHeight + tolerance ? ["bottom"] : []) ], rect: layer.el.getBoundingClientRect(), clip: layer.el.getBoundingClientRect() }
+    }
+    return null
+  }
+
+  const overlapFor = (left, right) => {
+    for (const a of left.rects) for (const b of right.rects) {
+      const box = { left: Math.max(a.left, b.left), top: Math.max(a.top, b.top), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) }
+      box.width = box.right - box.left
+      box.height = box.bottom - box.top
+      if (box.width > tolerance && box.height > tolerance) return box
+    }
+    return null
+  }
+
+  const round = (value) => Math.round(value * 100) / 100
+  const rectData = (rect) => rect ? { x: round(rect.left), y: round(rect.top), w: round(Number.isFinite(rect.width) ? rect.width : rect.right - rect.left), h: round(Number.isFinite(rect.height) ? rect.height : rect.bottom - rect.top), right: round(rect.right), bottom: round(rect.bottom) } : null
+  const textGapFor = (left, right) => {
+    let nearest = Infinity
+    for (const leftRect of left.rects) for (const rightRect of right.rects) {
+      const horizontal = Math.max(leftRect.left - rightRect.right, rightRect.left - leftRect.right, 0)
+      const vertical = Math.max(leftRect.top - rightRect.bottom, rightRect.top - leftRect.bottom, 0)
+      const distance = horizontal && vertical ? Math.hypot(horizontal, vertical) : Math.max(horizontal, vertical)
+      nearest = Math.min(nearest, distance)
+    }
+    return Number.isFinite(nearest) ? nearest : null
+  }
+
+  const frameMarginIssues = (frame) => {
+    const issues = []
+    for (const fragment of frame.textFragments) {
+      if (fragment.animating) continue
+      for (const rect of fragment.rects) {
+        const distances = {
+          left: rect.left - viewport.left,
+          top: rect.top - viewport.top,
+          right: viewport.right - rect.right,
+          bottom: viewport.bottom - rect.bottom,
+        }
+        const sides = Object.entries(distances)
+          .filter(([, distance]) => distance < minimumTextFrameMargin)
+          .map(([side]) => side)
+        if (sides.length) {
+          issues.push({
+            type: "text-frame-margin",
+            phase: frame.phase,
+            time: frame.time,
+            selector: fragment.selector,
+            layerSelector: fragment.layerSelector,
+            text: fragment.text,
+            sides,
+            minimum: minimumTextFrameMargin,
+            distance: Math.min(...sides.map((side) => distances[side])),
+            box: rectData(rect),
+          })
+          break
+        }
+      }
+    }
+    return issues
+  }
+
+  const unionRect = (rects) => rects.length ? rects.reduce((out, rect) => ({ left: Math.min(out.left, rect.left), top: Math.min(out.top, rect.top), right: Math.max(out.right, rect.right), bottom: Math.max(out.bottom, rect.bottom) }), { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity }) : null
+  const visibleText = (root, stopOnly = false) => {
+    const collect = (node) => {
+      if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || ""
+      if (node.nodeType !== Node.ELEMENT_NODE) return ""
+      if (node.tagName === "BR") return "\n"
+      if (isAriaHidden(node)) return ""
+      if (stopOnly && node !== root && node.closest("[data-ob-stop-frame=\"false\"]")) return ""
+      if (node !== root && !visible(node)) return ""
+      return [...node.childNodes].map(collect).join("")
+    }
+    return collect(root)
+  }
+  const capture = (phase, time = null) => {
+    const textFragments = []
+    const layers = [...scene.children].map((el) => {
+      const isVisible = visible(el)
+      const rects = isVisible ? textRects(el) : []
+      const selector = selectorFor(el)
+      if (isVisible && rects.length) textFragments.push(...fragmentsFor(el, selector))
+      const contentRect = unionRect(rects)
+      const tag = el.tagName.toLowerCase()
+      const style = getComputedStyle(el)
+      const zIndex = style.zIndex === "auto" ? null : Number(style.zIndex)
+      const layerText = isVisible ? visibleText(el) : (el.textContent || "")
+      const stopText = isVisible ? visibleText(el, true) : ""
+      const metrics = rects.length ? textMetrics(el) : { minFontSize: null, minLineHeight: null }
+      const box = rectData(el.getBoundingClientRect())
+      return { el, rects, selector, tag, type: rects.length ? "text" : tag === "img" ? "image" : tag === "video" ? "video" : "layer", visible: isVisible, animating: animatingLayers.has(el), zIndex: Number.isFinite(zIndex) ? zIndex : null, text: layerText.replace(/\s+/g, " ").trim().slice(0, 140), stopText: stopText.replace(/\s+/g, " ").trim().slice(0, 140), minFontSize: metrics.minFontSize, minLineHeight: metrics.minLineHeight, x: box.x, y: box.y, w: box.w, h: box.h, box, contentBox: rectData(contentRect), phase, time }
+    })
+    return { phase, time, layers, textLayers: layers.filter((layer) => layer.visible && layer.rects.length), textFragments }
+  }
+  const baseline = capture("layout")
+  const publicLayer = ({ el, rects, ...layer }) => layer
+  const baselineFrameMarginIssues = frameMarginIssues(baseline)
+  if (window.__openBannerPreflightOnly) return { width: innerWidth, height: innerHeight, activeBreakpoint, coordinateSpace: "ad-viewport-css-px", minimumTextGap, minimumTextFrameMargin, preflightFragments: baseline.textFragments.map(publicLayer), layers: baseline.layers.map(publicLayer), issues: baselineFrameMarginIssues, pass: baselineFrameMarginIssues.length === 0 }
+  const requiredText = baseline.textLayers.filter((layer) => layer.stopText).map((layer) => ({ selector: layer.selector, text: layer.stopText }))
+  settleStyle.remove()
+  const readState = sizeTimeline
+  const authoredDuration = Number(readState.duration) || 0
+  const loopEnd = Number(readState.loopEnd) || 0
+  const requestedLoops = Math.round(Number(readState.loops) || 0)
+  const passes = loopEnd > 0 && authoredDuration > 0 ? Math.max(1, requestedLoops > 0 ? Math.min(requestedLoops, Math.floor(30000 / authoredDuration) || 1) : Math.floor(30000 / authoredDuration) || 1) : 1
+  const motionLength = authoredDuration * passes
+  const settledAt = Math.min(motionLength, loopEnd > 0 ? loopEnd : Math.max(0, authoredDuration - 1))
+  const animations = [...document.getAnimations()]
+  const animationNameOf = (animation) => String(animation.animationName || "")
+  const isMotionAnimation = (animation) => {
+    const name = animationNameOf(animation)
+    const timing = animation.effect?.getTiming?.() || {}
+    const iterations = Number(timing.iterations)
+    return Boolean(name && name !== "none" && !/(?:show|hide|pulse)$/i.test(name) && Number.isFinite(iterations))
+  }
+  const isEntranceAnimation = (animation) => {
+    const name = animationNameOf(animation)
+    return /(?:-in|^strip-in$|^chat-(?:rise|pop)$)/i.test(name)
+  }
+  const ownerLayer = (target) => target?.closest?.(".scene > *") || null
+  const animationEndTime = (animation) => {
+    const timing = animation.effect?.getTiming?.() || {}
+    const delay = Number(timing.delay) || 0
+    const duration = Number(timing.duration) || 0
+    const iterations = Number(timing.iterations)
+    return Number.isFinite(iterations) ? delay + duration * iterations + (Number(timing.endDelay) || 0) : null
+  }
+  const refreshAnimatingLayers = () => {
+    animatingLayers = new Set()
+    animatingTargets = new Set()
+    for (const animation of animations) {
+      if (!isMotionAnimation(animation)) continue
+      const owner = ownerLayer(animation.effect?.target)
+      if (!owner) continue
+      const timing = animation.effect?.getTiming?.() || {}
+      const computed = animation.effect?.getComputedTiming?.() || {}
+      const current = Number(animation.currentTime)
+      const delay = Number(timing.delay) || 0
+      const duration = Number(timing.duration) || 0
+      const iterations = Number(timing.iterations) || 1
+      const active = computed.phase === "active" || (Number.isFinite(current) && current > delay && current < delay + duration * iterations)
+      const progress = Number(computed.progress)
+      if (active && (!Number.isFinite(progress) || (progress > .001 && progress < .999))) { animatingTargets.add(animation.effect?.target); if (animation.effect?.target === owner) animatingLayers.add(owner) }
+    }
+  }
+  const pauseAt = async (time, phase) => {
+    for (const animation of animations) { try { animation.pause(); animation.currentTime = time } catch {} }
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    refreshAnimatingLayers()
+    return capture(phase, time)
+  }
+  const sampleTimes = new Set()
+  const boundaryTimes = new Set()
+  const randomTimes = new Set()
+  const addSample = (time) => { const value = Math.round(Number(time)); if (Number.isFinite(value)) sampleTimes.add(Math.max(0, Math.min(Math.max(1, motionLength) - 1, value))) }
+  const sampleOffsets = passes > 1 ? [0, (passes - 1) * authoredDuration] : [0]
+  if (authoredDuration > 0) {
+    for (const offset of sampleOffsets) {
+      for (let time = 0; time < authoredDuration; time += motionSampleStep) addSample(offset + time)
+      addSample(offset + authoredDuration - 1)
+    }
+  } else addSample(0)
+  for (const animation of animations) {
+    if (!isMotionAnimation(animation) || !isEntranceAnimation(animation)) continue
+    const end = animationEndTime(animation)
+    if (end == null || end < 0 || end > motionLength) continue
+    boundaryTimes.add(Math.round(end))
+    addSample(end)
+  }
+  let randomSeed = 0x9e3779b9
+  const nextRandom = () => { randomSeed = (1664525 * randomSeed + 1013904223) >>> 0; return randomSeed / 0x100000000 }
+  for (const offset of sampleOffsets) for (let index = 0; index < randomMotionSamples; index++) { const time = offset + Math.floor(nextRandom() * Math.max(1, authoredDuration - 1)); randomTimes.add(time); addSample(time) }
+  const motionFrames = []
+  for (const time of [...sampleTimes].sort((left, right) => left - right)) motionFrames.push(await pauseAt(time, "motion"))
+  const settledFrame = await pauseAt(settledAt, "settled")
+  const finalFrame = await pauseAt(motionLength + 10, "stop-frame")
+  const frames = [baseline, settledFrame, finalFrame]
+  const issues = []
+  const issueIndex = new Map()
+  const addIssue = (issue) => {
+    const subtype = issue.fontSize != null ? "font" : issue.lineHeight != null ? "line" : issue.gap != null ? "gap" : (issue.sides || []).join(",")
+    const key = [issue.type, issue.phase, issue.selector, issue.otherSelector || "", subtype].join("|")
+    const existing = issueIndex.get(key)
+    if (existing && issue.phase === "motion") {
+      existing.firstSeenAtMs = Math.min(existing.firstSeenAtMs, issue.time)
+      existing.lastSeenAtMs = Math.max(existing.lastSeenAtMs, issue.time)
+      existing.sampleCount += 1
+      if ((issue.overlap?.width || 0) * (issue.overlap?.height || 0) > (existing.overlap?.width || 0) * (existing.overlap?.height || 0)) existing.overlap = issue.overlap
+      return
+    }
+    if (issue.phase === "motion") Object.assign(issue, { firstSeenAtMs: issue.time, lastSeenAtMs: issue.time, sampleCount: 1 })
+    issueIndex.set(key, issue)
+    issues.push(issue)
+  }
+  let transitionIgnoredPairs = 0
+  const addFrameIssues = (frame) => {
+    for (const issue of frameMarginIssues(frame)) addIssue(issue)
+    const motionOnly = frame.phase === "motion"
+    if (!motionOnly) {
+      for (const layer of frame.textLayers) {
+        if (layer.animating) continue
+        if (layer.minFontSize != null && layer.minFontSize < minimumFontSize - 0.01) addIssue({ type: "text-too-small", phase: frame.phase, time: frame.time, selector: layer.selector, text: layer.text, fontSize: layer.minFontSize, minimum: minimumFontSize })
+        if (layer.minLineHeight != null && layer.minLineHeight < minimumLineHeight - 0.01) addIssue({ type: "text-too-small", phase: frame.phase, time: frame.time, selector: layer.selector, text: layer.text, lineHeight: layer.minLineHeight, minimumLineHeight })
+        const cropped = cropFor(layer)
+        if (cropped) addIssue({ type: "text-cropped", phase: frame.phase, time: frame.time, selector: layer.selector, text: layer.text, sides: cropped.sides, box: layer.box, contentBox: layer.contentBox })
+      }
+    }
+    const fragments = frame.textFragments
+    for (let index = 0; index < fragments.length; index++) {
+      const fragment = fragments[index]
+      for (const other of fragments.slice(index + 1)) {
+        if (fragment.layerSelector === other.layerSelector && !fragment.independent && !other.independent) continue
+        const overlap = overlapFor(fragment, other)
+        const gap = overlap ? null : textGapFor(fragment, other)
+        const tooClose = gap != null && gap < minimumTextGap
+        if (fragment.animating || other.animating) {
+          if (overlap || tooClose) transitionIgnoredPairs++
+          continue
+        }
+        if (overlap) addIssue({ type: "text-overlap", phase: frame.phase, time: frame.time, selector: fragment.selector, otherSelector: other.selector, layerSelector: fragment.layerSelector, otherLayerSelector: other.layerSelector, text: fragment.text, otherText: other.text, overlap })
+        else if (tooClose) addIssue({ type: "text-too-close", phase: frame.phase, time: frame.time, selector: fragment.selector, otherSelector: other.selector, layerSelector: fragment.layerSelector, otherLayerSelector: other.layerSelector, text: fragment.text, otherText: other.text, gap, minimum: minimumTextGap })
+      }
+    }
+  }
+  addFrameIssues(baseline)
+  for (const frame of motionFrames) addFrameIssues(frame)
+  addFrameIssues(settledFrame)
+  addFrameIssues(finalFrame)
+  for (const required of requiredText) {
+    const actual = finalFrame.textLayers.find((layer) => layer.selector === required.selector)
+    if (!actual || !actual.text) addIssue({ type: "stop-frame-missing-text", phase: "stop-frame", time: finalFrame.time, selector: required.selector, text: required.text })
+  }
+  const publicFrame = (frame) => ({ ...frame, layers: frame.layers.map(publicLayer), textLayers: frame.textLayers.map(publicLayer), textFragments: frame.textFragments.map(publicLayer) })
+  return { width: innerWidth, height: innerHeight, coordinateSpace: "ad-viewport-css-px", minimumTextGap, minimumTextFrameMargin, stopFrameTime: motionLength, motionSampleStepMs: motionSampleStep, sampledFrameCount: motionFrames.length, sampleTimes: [...sampleTimes].sort((left, right) => left - right), samplePlan: { strategy: "intervals + entrance-end boundaries + deterministic random paused states", boundaryTimes: [...boundaryTimes].sort((left, right) => left - right), randomTimes: [...randomTimes].sort((left, right) => left - right), randomCount: randomMotionSamples, transitionPolicy: "ignore text collision pairs while either layer has an active visual transition" }, transitionIgnoredPairs, preflightFragments: baseline.textFragments.map(publicLayer), frames: frames.map(publicFrame), layers: baseline.layers.map(({ el, rects, ...layer }) => layer), issues, pass: issues.length === 0 }
+}
+
+async function validateSize({ url, width, height, delayMs = 100, tolerance = 1, minFontSize = 10, minLineHeight = 8, motionSampleStepMs = MOTION_SAMPLE_STEP_MS, randomMotionSamples = RANDOM_MOTION_SAMPLE_COUNT, preflightOnly = false }) {
   const chrome = await findChrome()
   if (!chrome) throw new Error('no Chrome/Edge binary found; set OPEN_BANNER_CHROME to one')
   const profile = path.join(os.tmpdir(), 'open-banner-validate-' + process.pid + '-' + Date.now())
@@ -541,7 +811,15 @@ async function validateSize({ url, width, height, delayMs = 100, tolerance = 1 }
     await client.send('Page.navigate', { url })
     await client.once('Page.loadEventFired')
     await sleep(Math.max(0, delayMs))
-    const expression = 'window.__openBannerValidationTolerance = ' + (Number(tolerance) || 1) + ';' + validationExpression
+    const randomCount = Math.max(0, Math.round(Number.isFinite(Number(randomMotionSamples)) ? Number(randomMotionSamples) : RANDOM_MOTION_SAMPLE_COUNT))
+    const expression = 'window.__openBannerValidationTolerance = ' + (Number(tolerance) || 1)
+      + ';window.__openBannerMinimumTextSize = ' + (Number(minFontSize) || 10)
+      + ';window.__openBannerMinimumLineHeight = ' + (Number(minLineHeight) || 8)
+      + ';window.__openBannerMotionSampleStep = ' + (Number(motionSampleStepMs) || MOTION_SAMPLE_STEP_MS)
+      + ';window.__openBannerRandomMotionSamples = ' + randomCount
+      + ';window.__openBannerMinimumTextGap = ' + MIN_TEXT_GAP_PX
+      + ';window.__openBannerMinimumTextFrameMargin = ' + textFrameMarginForSize({ width, height })
+      + ';window.__openBannerPreflightOnly = ' + (preflightOnly ? 'true' : 'false') + ';(' + validationExpression.toString() + ')()'
     const result = await client.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
     client.close()
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || 'validation script failed')
@@ -551,12 +829,138 @@ async function validateSize({ url, width, height, delayMs = 100, tolerance = 1 }
   }
 }
 
+function addPreflightReport(result, tolerance) {
+  const viewport = { left: 0, top: 0, right: result.width, bottom: result.height }
+  const frameMargin = textFrameMarginForSize({ width: result.width, height: result.height })
+  const reports = [{ source: 'layout', time: null, fragments: result.preflightFragments || [] }]
+  for (const frame of result.frames || []) {
+    if (frame.phase === 'layout') continue
+    const fragments = (frame.textFragments || []).filter((fragment) => !fragment.animating)
+    if (fragments.length) reports.push({ source: frame.phase, time: frame.time, fragments })
+  }
+  const collisionMap = new Map()
+  for (const report of reports) {
+    for (const collision of analyzePreflightCollisions(report.fragments, { viewport, tolerance, gap: MIN_TEXT_GAP_PX, frameMargin })) {
+      const pair = collision.otherLayerSelector
+        ? [collision.layerSelector, collision.otherLayerSelector].sort().join('|')
+        : collision.layerSelector
+      const key = collision.type + '|' + pair
+      const existing = collisionMap.get(key)
+      if (existing) {
+        existing.observedAtMs = existing.observedAtMs ?? collision.observedAtMs
+        existing.observedAt = existing.observedAt || report.source
+        existing.observedAtTimes = [...new Set([...(existing.observedAtTimes || []), report.time].filter((time) => time != null))]
+      } else {
+        collision.observedAt = report.source
+        collision.observedAtMs = report.time
+        collision.observedAtTimes = report.time == null ? [] : [report.time]
+        collisionMap.set(key, collision)
+      }
+    }
+  }
+  const preflightCollisions = [...collisionMap.values()]
+  result.preflight = {
+    fragmentCount: (result.preflightFragments || []).length,
+    collisionCount: preflightCollisions.length,
+    autoFixableCount: preflightCollisions.filter((collision) => collision.resolution === 'auto-relocate').length,
+    layoutRequiredCount: preflightCollisions.filter((collision) => collision.resolution === 'layout-required').length,
+    collisions: preflightCollisions,
+  }
+  if (preflightCollisions.length) {
+    const unmatched = []
+    for (const collision of preflightCollisions) {
+      const issueType = collision.type === 'preflight-overlap'
+        ? 'text-overlap'
+        : collision.type === 'preflight-text-gap' ? 'text-too-close' : 'text-frame-margin'
+      const matchingIssue = (result.issues || []).find((issue) => {
+        if (issue.type !== issueType) return false
+        if (issueType === 'text-frame-margin') return issue.layerSelector === collision.layerSelector
+        const pair = new Set([collision.layerSelector, collision.otherLayerSelector])
+        return new Set([issue.layerSelector, issue.otherLayerSelector]).size === 2
+          && [...pair].every((selector) => [issue.layerSelector, issue.otherLayerSelector].includes(selector))
+      })
+      if (matchingIssue) matchingIssue.preflight = { resolution: collision.resolution, suggestions: collision.suggestions, observedAt: collision.observedAt, observedAtMs: collision.observedAtMs, timeWindow: collision.timeWindow }
+      else unmatched.push(collision)
+    }
+    result.issues = [...(result.issues || []), ...unmatched]
+    result.pass = false
+  }
+  return result
+}
+
 /**
- * Render every declared size in a creative and check visible text layers for
- * pairwise overlap and for glyphs clipped by the ad viewport or an overflow
- * ancestor. The result is intentionally structured for both the UI and MCP.
+ * Render every declared size and check visible text layers at regular paused
+ * states, entrance boundaries, and deterministic random points. Active visual
+ * transitions are diagnostic-only for collision purposes; stable overlaps are
+ * hard failures. The result also carries the bbox/timing preflight used by the
+ * UI and MCP to propose a relocation before asking for a new layout.
  */
 export async function validateAd(dir, {
+  delayMs = 100,
+  tolerance = 1,
+  minFontSize = 10,
+  minLineHeight = 8,
+  motionSampleStepMs = MOTION_SAMPLE_STEP_MS,
+  randomMotionSamples = RANDOM_MOTION_SAMPLE_COUNT,
+  baseUrl = 'http://localhost:' + (Number(process.env.OPEN_BANNER_PORT) || 8791),
+} = {}) {
+  const files = await adSizeFiles(dir)
+  if (!files.length) throw new Error('no ad size HTML files found')
+  const checked = []
+  for (const file of files) {
+    try {
+      const result = await validateSize({
+        url: (baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl) + file.path,
+        width: file.width,
+        height: file.height,
+        delayMs,
+        tolerance,
+        minFontSize,
+        minLineHeight,
+        motionSampleStepMs,
+        randomMotionSamples,
+      })
+      addPreflightReport(result, tolerance)
+      checked.push({ ...file, ...result })
+    } catch (err) {
+      checked.push({ ...file, layers: [], issues: [{ type: 'render-error', message: String(err.message || err) }], pass: false })
+    }
+  }
+  const issues = checked.flatMap((result) => result.issues.map((issue) => ({ ...issue, path: result.path, width: result.width, height: result.height })))
+  const preflightTypes = ['preflight-overlap', 'preflight-text-gap', 'preflight-frame-margin']
+  return {
+    directory: toRepoPath(dir),
+    pass: checked.every((result) => result.pass),
+    checked,
+    summary: {
+      sizeCount: checked.length,
+      layerCount: checked.reduce((sum, result) => sum + result.layers.length, 0),
+      sampledFrameCount: checked.reduce((sum, result) => sum + (result.sampledFrameCount || 0), 0),
+      sampledBoundaryCount: checked.reduce((sum, result) => sum + (result.samplePlan?.boundaryTimes?.length || 0), 0),
+      sampledRandomCount: checked.reduce((sum, result) => sum + (result.samplePlan?.randomTimes?.length || 0), 0),
+      transitionIgnoredPairCount: checked.reduce((sum, result) => sum + (result.transitionIgnoredPairs || 0), 0),
+      overlapCount: issues.filter((issue) => issue.type === 'text-overlap').length,
+      motionOverlapCount: issues.filter((issue) => issue.type === 'text-overlap' && issue.phase === 'motion').length,
+      preflightCollisionCount: issues.filter((issue) => preflightTypes.includes(issue.type)).length,
+      autoFixableCollisionCount: issues.filter((issue) => preflightTypes.includes(issue.type) && issue.resolution === 'auto-relocate').length,
+      layoutRequiredCollisionCount: issues.filter((issue) => preflightTypes.includes(issue.type) && issue.resolution === 'layout-required').length,
+      croppedCount: issues.filter((issue) => issue.type === 'text-cropped').length,
+      tooSmallCount: issues.filter((issue) => issue.type === 'text-too-small').length,
+      tooCloseCount: issues.filter((issue) => issue.type === 'text-too-close').length,
+      textFrameMarginCount: issues.filter((issue) => issue.type === 'text-frame-margin').length,
+      missingStopTextCount: issues.filter((issue) => issue.type === 'stop-frame-missing-text').length,
+      errorCount: issues.filter((issue) => !['text-overlap', ...preflightTypes, 'text-too-close', 'text-frame-margin', 'text-cropped', 'text-too-small', 'stop-frame-missing-text'].includes(issue.type)).length,
+    },
+    issues,
+  }
+}
+
+/**
+ * Run only the layout/timing preflight. This is intentionally separate from
+ * validateAd: an agent can inspect stable bboxes and receive relocation or
+ * new-layout recommendations before spending time on screenshots.
+ */
+export async function preflightAd(dir, {
   delayMs = 100,
   tolerance = 1,
   baseUrl = 'http://localhost:' + (Number(process.env.OPEN_BANNER_PORT) || 8791),
@@ -572,8 +976,9 @@ export async function validateAd(dir, {
         height: file.height,
         delayMs,
         tolerance,
+        preflightOnly: true,
       })
-      checked.push({ ...file, ...result })
+      checked.push({ ...file, ...addPreflightReport(result, tolerance) })
     } catch (err) {
       checked.push({ ...file, layers: [], issues: [{ type: 'render-error', message: String(err.message || err) }], pass: false })
     }
@@ -585,10 +990,13 @@ export async function validateAd(dir, {
     checked,
     summary: {
       sizeCount: checked.length,
-      layerCount: checked.reduce((sum, result) => sum + result.layers.length, 0),
-      overlapCount: issues.filter((issue) => issue.type === 'text-overlap').length,
-      croppedCount: issues.filter((issue) => issue.type === 'text-cropped').length,
-      errorCount: issues.filter((issue) => !['text-overlap', 'text-cropped'].includes(issue.type)).length,
+      fragmentCount: checked.reduce((sum, result) => sum + (result.preflight?.fragmentCount || 0), 0),
+      preflightCollisionCount: issues.filter((issue) => ['preflight-overlap', 'preflight-text-gap', 'preflight-frame-margin'].includes(issue.type)).length,
+      autoFixableCollisionCount: issues.filter((issue) => ['preflight-overlap', 'preflight-text-gap', 'preflight-frame-margin'].includes(issue.type) && issue.resolution === 'auto-relocate').length,
+      layoutRequiredCollisionCount: issues.filter((issue) => ['preflight-overlap', 'preflight-text-gap', 'preflight-frame-margin'].includes(issue.type) && issue.resolution === 'layout-required').length,
+      tooCloseCount: issues.filter((issue) => issue.type === 'text-too-close').length,
+      textFrameMarginCount: issues.filter((issue) => issue.type === 'text-frame-margin').length,
+      errorCount: issues.filter((issue) => issue.type === 'render-error').length,
     },
     issues,
   }
@@ -668,7 +1076,13 @@ export async function createAdFromTemplate(template, adName) {
     if (f.name === 'meta.json') continue // editor-only metadata, not part of a creative
     const target = path.join(destDir, f.name)
     await mkdir(path.dirname(target), { recursive: true })
-    await writeFile(target, await readFile(f.full))
+    let content = await readFile(f.full)
+    if (/\.html?$/i.test(f.name)) {
+      const html = content.toString('utf8')
+      const state = readStateFromHtml(html) || emptyState()
+      content = Buffer.from(applyStateToHtml(html, state, f.name.replace(/\.html?$/i, '')))
+    }
+    await writeFile(target, content)
   }
   const entry = files.map((f) => f.name).filter((n) => /\.html?$/i.test(n)).sort()[0]
   return { dir: toRepoPath(destDir), entry: toRepoPath(path.join(destDir, entry)) }

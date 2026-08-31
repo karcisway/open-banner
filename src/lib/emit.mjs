@@ -6,6 +6,7 @@
 // rest of the animation library never reaches the export.
 
 import { keyframeBody, suggestedEase, AMBIENT_WINDOW_MS } from './animations.mjs'
+import { QUALITY_VERSION } from './quality.mjs'
 
 export const BP_MEDIA = {
   default: null,
@@ -20,17 +21,52 @@ export const CSS_MARKER = '/* === open-banner overrides === */'
 export function emptyState() {
   return {
     version: 2,
-    // loopEnd is the mark on the timeline where the loop body ends: everything
-    // before it repeats `loops` times, everything after it is the outro that
-    // plays once, after the last pass, and is where the ad comes to rest.
-    // loopEnd null means "never decided" — the editor then places the mark a
-    // second before the end on load. 0 means the author deliberately removed it.
+    // loopEnd is the editor's rest marker. The exported loop repeats the full
+    // authored timeline for the requested passes, then the final pass holds;
+    // this keeps the stop frame complete even when the marker is near the end.
+    // loopEnd null means "never decided" — the editor places it a second before
+    // the end on load. 0 means the author deliberately removed it.
     timeline: { duration: 8000, loop: 'once', loopEnd: null, loops: 3 },
+    // A creative always has a real final frame. Repeated passes may still use
+    // exits, but the last pass keeps its copy visible so the ad never lands
+    // on an empty or partially animated result.
+    quality: { version: QUALITY_VERSION, stopFrame: 'final', autoSplitNarrow: true },
+    // Shared timing preserves the original editor behaviour. In per-size mode
+    // each declared format can keep its own duration and loop mark.
+    timelineMode: 'shared',
+    timelineBySize: {},
     sizes: null, // the resolutions this creative ships; seeded from its files
     overrides: { default: {}, breakpoint1: {}, breakpoint2: {} },
     text: {},
     images: {},
   }
+}
+
+function clone(value) {
+  return value == null ? value : JSON.parse(JSON.stringify(value))
+}
+
+/** Return the timeline that should be emitted for one concrete ad format. */
+export function timelineForSize(state, sizeKey) {
+  const base = clone(state?.timeline || emptyState().timeline)
+  if (state?.timelineMode !== 'per-size' || !sizeKey) return base
+  return { ...base, ...(state?.timelineBySize?.[sizeKey] || {}) }
+}
+
+/** Clone a state and select the concrete format's timeline for emission. */
+export function stateForSize(state, sizeKey) {
+  const out = clone(state || emptyState())
+  out.quality = { ...emptyState().quality, ...(out.quality || {}) }
+  out.timeline = timelineForSize(out, sizeKey)
+  if (sizeKey) {
+    for (const bp of ['default', 'breakpoint1', 'breakpoint2']) {
+      for (const entry of Object.values(out.overrides?.[bp] || {})) {
+        const sized = entry?.fontSizeBySize?.[sizeKey]
+        if (sized != null && Number.isFinite(Number(sized))) entry.fontSize = Number(sized)
+      }
+    }
+  }
+  return out
 }
 
 export function sanitize(sel) {
@@ -64,7 +100,7 @@ function animPart(base, slot, spec) {
   // that an ad's motion has to stop within 30 seconds.
   if (slot === 'amb') {
     const iterations = Math.max(1, Math.ceil((AMBIENT_WINDOW_MS - delay) / duration))
-    return { keyframes, name, duration, delay, ease, iterations, ambient: true }
+    return { keyframes, name, duration, delay, ease, iterations, ambient: true, slot }
   }
   // `in` needs backwards fill so the layer sits hidden at its 0% frame before
   // its delay elapses. `out` must NOT backward-fill: it sits later in the
@@ -72,7 +108,7 @@ function animPart(base, slot, spec) {
   // 0% frame (the resting, visible state) would win the cascade for the
   // entire pre-exit window and stomp the entrance's hidden state — the layer
   // would show at full opacity from time zero instead of animating in.
-  return { keyframes, name, duration, delay, ease, fill: slot === 'out' ? 'forwards' : 'both' }
+  return { keyframes, name, duration, delay, ease, fill: slot === 'out' ? 'forwards' : 'both', slot }
 }
 
 /**
@@ -87,13 +123,13 @@ function visParts(base, entry, total) {
   if (entry.startMs > 0) {
     parts.push({
       keyframes: `@keyframes ${base}-show { from { visibility: hidden; } to { visibility: visible; } }\n`,
-      name: `${base}-show`, duration: 1, delay: Math.round(entry.startMs), ease: 'linear', fill: 'both',
+      name: `${base}-show`, duration: 1, delay: Math.round(entry.startMs), ease: 'linear', fill: 'both', slot: 'visibility-start',
     })
   }
   if (entry.endMs != null && (!total || entry.endMs < total)) {
     parts.push({
       keyframes: `@keyframes ${base}-hide { from { visibility: visible; } to { visibility: hidden; } }\n`,
-      name: `${base}-hide`, duration: 1, delay: Math.round(entry.endMs), ease: 'linear', fill: 'both',
+      name: `${base}-hide`, duration: 1, delay: Math.round(entry.endMs), ease: 'linear', fill: 'both', slot: 'visibility-end',
     })
   }
   return parts
@@ -125,13 +161,20 @@ function visParts(base, entry, total) {
  */
 function expandParts(parts, loop) {
   const passes = loop ? loop.passes : 1
-  if (passes < 2) return parts.map((part) => shorthandOf(part, part.delay))
+  const preserveFinalStopFrame = loop?.stopFrame !== false
+  const keepPartAtFinal = (part, isFinal) => !(preserveFinalStopFrame && isFinal
+    && (part.slot === 'out' || part.slot === 'visibility-end'))
+  if (passes < 2) return parts
+    .filter((part) => keepPartAtFinal(part, true))
+    .map((part) => shorthandOf(part, part.delay))
   const { total } = loop
   const ambient = parts.filter((part) => part.ambient)
   const repeatable = parts.filter((part) => !part.ambient)
   const out = []
   for (let k = 0; k < passes; k++) {
+    const isFinal = k === passes - 1
     for (const part of repeatable) {
+      if (!keepPartAtFinal(part, isFinal)) continue
       out.push(shorthandOf(part, part.delay + k * total, k === 0 ? part.fill : 'forwards'))
     }
   }
@@ -174,6 +217,7 @@ export function ruleFor(selector, entry, bp, total, loop) {
   // startTransform() in engine.js, which scales these alongside width/height
   // so a bigger box doesn't leave the text (or a pill's corners) behind
   if (entry.fontSize != null) decls += `  font-size: ${round(entry.fontSize)}px;\n`
+  if (['inline', 'block', 'inline-block', 'none'].includes(entry.display)) decls += `  display: ${entry.display};\n`
   if (entry.radius != null) decls += `  border-radius: ${round(entry.radius)}px;\n`
   // Rotation rides in a custom property because every animation preset composes
   // its own transform with `var(--ob-rot,)` — otherwise the running animation
@@ -206,7 +250,11 @@ function indent(s) {
 export function buildCssBlock(state) {
   const ov = state?.overrides || {}
   const total = state?.timeline?.duration
-  const loop = { total: total || 0, passes: loopPassesOf(state) }
+  const loop = {
+    total: total || 0,
+    passes: loopPassesOf(state),
+    stopFrame: state?.quality?.stopFrame !== 'none',
+  }
   let out = ''
   for (const [selector, entry] of Object.entries(ov.default || {})) out += ruleFor(selector, entry, 'default', total, loop)
   for (const bp of ['breakpoint1', 'breakpoint2']) {
@@ -227,7 +275,13 @@ export function readStateFromHtml(html) {
 
 /** v1 stored a single `anim` with fromx/fromy/fade; map it onto the In slot. */
 export function migrate(state) {
-  if (!state || state.version >= 2) return state
+  if (!state) return state
+  if (state.version >= 2) {
+    state.timelineMode = state.timelineMode || 'shared'
+    state.timelineBySize = state.timelineBySize || {}
+    state.quality = { ...emptyState().quality, ...(state.quality || {}) }
+    return state
+  }
   for (const bp of Object.keys(state.overrides || {})) {
     for (const entry of Object.values(state.overrides[bp])) {
       if (entry.anim && !entry.in) {
@@ -243,6 +297,9 @@ export function migrate(state) {
     }
   }
   state.version = 2
+  state.timelineMode = state.timelineMode || 'shared'
+  state.timelineBySize = state.timelineBySize || {}
+  state.quality = { ...emptyState().quality, ...(state.quality || {}) }
   return state
 }
 
@@ -257,8 +314,9 @@ function replaceOrInsert(html, tagRe, replacement) {
  * idempotent: saving again replaces them rather than stacking copies.
  * `stripEditorState` in lib.mjs removes the state block again on export.
  */
-export function applyStateToHtml(html, state) {
-  const css = buildCssBlock(state)
+export function applyStateToHtml(html, state, selectedSize = null) {
+  const emittedState = selectedSize ? stateForSize(state, selectedSize) : state
+  const css = buildCssBlock(emittedState)
   let out = html
   out = replaceOrInsert(
     out,
@@ -268,7 +326,7 @@ export function applyStateToHtml(html, state) {
   out = replaceOrInsert(
     out,
     new RegExp(`<script[^>]*id=["']${STATE_ID}["'][^>]*>[\\s\\S]*?</script>`, 'i'),
-    `<script type="application/json" id="${STATE_ID}">${JSON.stringify(state)}</script>`,
+    `<script type="application/json" id="${STATE_ID}">${JSON.stringify(emittedState)}</script>`,
   )
   return out
 }
@@ -277,13 +335,22 @@ export function applyStateToHtml(html, state) {
 export function mergeState(base, patch) {
   const out = base || emptyState()
   if (patch.timeline) out.timeline = { ...out.timeline, ...patch.timeline }
+  if (patch.timelineMode) out.timelineMode = patch.timelineMode
+  if (patch.timelineBySize) out.timelineBySize = { ...(out.timelineBySize || {}), ...clone(patch.timelineBySize) }
   if (patch.sizes) out.sizes = patch.sizes
+  if (patch.quality) out.quality = { ...emptyState().quality, ...(out.quality || {}), ...clone(patch.quality) }
   for (const bp of ['default', 'breakpoint1', 'breakpoint2']) {
     for (const [sel, entry] of Object.entries(patch.overrides?.[bp] || {})) {
-      out.overrides[bp][sel] = { ...(out.overrides[bp][sel] || {}), ...entry }
+      const current = out.overrides[bp][sel] || {}
+      const merged = { ...current, ...entry }
+      if (entry.fontSizeBySize) merged.fontSizeBySize = { ...(current.fontSizeBySize || {}), ...clone(entry.fontSizeBySize) }
+      out.overrides[bp][sel] = merged
     }
   }
   Object.assign(out.text, patch.text || {})
   Object.assign(out.images, patch.images || {})
+  if (!out.timelineMode) out.timelineMode = 'shared'
+  if (!out.timelineBySize) out.timelineBySize = {}
+  if (!out.quality) out.quality = { ...emptyState().quality }
   return out
 }

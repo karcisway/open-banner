@@ -32,6 +32,11 @@
       <label class="tl-duration-label" for="tl-duration">Duration</label>
       <input type="number" id="tl-duration" step="500" value="8000" title="Total timeline length (ms)">
       <span class="tl-unit">ms</span>
+      <label class="tl-shared-label" title="Keep one timing for every declared format">
+        <input type="checkbox" id="tl-shared" checked>
+        <span>Shared timing</span>
+      </label>
+      <span id="tl-scope" class="tl-scope">Shared across formats</span>
     </div>
   </div>
   <div class="timeline-body">

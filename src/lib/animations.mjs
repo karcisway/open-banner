@@ -71,11 +71,11 @@ export const ANIMS = {
   },
   'wipe-in-left': {
     label: 'Wipe in ← left', dir: 'in',
-    kf: () => '0% { clip-path: inset(0 100% 0 0); } 100% { clip-path: inset(0 0 0 0); }',
+    kf: () => '0% { opacity: 0; clip-path: inset(0 100% 0 0); } 100% { opacity: 1; clip-path: inset(0 0 0 0); }',
   },
   'wipe-in-up': {
     label: 'Wipe in ↑ up', dir: 'in',
-    kf: () => '0% { clip-path: inset(100% 0 0 0); } 100% { clip-path: inset(0 0 0 0); }',
+    kf: () => '0% { opacity: 0; clip-path: inset(100% 0 0 0); } 100% { opacity: 1; clip-path: inset(0 0 0 0); }',
   },
   custom: {
     label: 'Custom offset', dir: 'in', knobs: ['fromx', 'fromy', 'fade'],

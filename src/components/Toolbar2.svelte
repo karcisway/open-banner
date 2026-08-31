@@ -17,7 +17,10 @@
   <div class="toolbar-cluster project-actions">
     <button class="btn small" id="load-disk-btn"><span class="tool-glyph">↥</span> Open</button>
     <button class="btn small" id="shot-btn"><span class="tool-glyph">▣</span> Capture</button>
-    <button class="btn small" id="validate-btn" title="Check every size for overlapping or cropped text"><span class="tool-glyph">✓</span> Validate</button>
+    <button class="btn small" id="validate-btn" title="Check paused animation boundaries, random states, text spacing, safe frame margins, stable bboxes, cropping, and the final stop frame"><span class="tool-glyph">✓</span> Quality check</button>
+    <span id="quality-badge" class="quality-badge pending" role="status" aria-live="polite" title="Quality check runs on every saved/exported creative">
+      <span class="quality-dot" aria-hidden="true"></span><span id="quality-label">QC pending</span>
+    </span>
     <button class="btn small code-trigger" id="code-btn">&lt;/&gt; Code lab</button>
   </div>
   <span class="toolbar-divider"></span>
